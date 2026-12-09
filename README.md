@@ -214,6 +214,8 @@ cortex-claude setup
 
 (`pip install --upgrade cortex-claude` is the equivalent if you installed via pip.)
 
+Interactive setup offers update notices for Claude Code and Codex. If enabled, Cortex checks PyPI in the background at most once a day. At the next session start after a newer stable release is found, you see its version and the upgrade command for your installation. You choose when to run it. To change this preference later, run `cortex-claude setup --hooks-only --update-notices` or `cortex-claude setup --hooks-only --no-update-notices`. For an older installation, use the manual upgrade above once to get this feature.
+
 ### Alternative: pip
 
 ```bash
