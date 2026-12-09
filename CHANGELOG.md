@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.15.0
+
+- Claude Code and Codex can announce a newer stable release at session start and show the upgrade command for your installation. To opt in when upgrading from 0.14.0 with uv, run `uv tool upgrade cortex-claude && cortex-claude setup --update-notices`. With pip, upgrade in the environment where you installed Cortex and then run `cortex-claude setup --update-notices`. The background check contacts PyPI at most once a day, and each release is announced once across both clients.
+- Prompt hooks reuse the running Cortex daemon. A local fallback handles a busy or unavailable daemon, and a retry can recover the reply after a disconnect without spending the session's memory budget twice.
+- Recovery tools and the daemon load archive and model dependencies when an operation needs them, which reduces startup work.
+- Hooks accept complete UTF-8 JSON events up to 8 MiB and report malformed or oversized input in the health dashboard.
+
 ## 0.14.0
 
 - Add an isolated, cross-process memory proof to the recovery CLI and Mavis dashboard. Test results never mark real client hooks active.
