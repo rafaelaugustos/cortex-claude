@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.16.0
+
+- Unused memories lose retrieval priority. By default, eligible memories retire after 90 idle days and remain recoverable for another 30 days before deletion. Explicit user rules, unresolved lesson conflicts and pinned items are protected. Use `cortex-claude retention list` to inspect retired items and `retention revive` to recover one.
+- The recovery queue imports pending operations and receipts into SQLite. Each batch commits before its legacy files are removed. Verified backups include the compact queue.
+- Fact search uses an indexed substring lookup. Projects can keep more than 20 sourced notes. The daemon prunes ignored directories during indexing and bounds its database connection cache.
+- The dashboard separates Claude and Codex token usage, cache reads and writes, native file reads and shell calls. Run `cortex-claude learning import-codex` to import provider counters for previously observed Codex sessions. The complex-task context budget is configurable and defaults to the existing 180-token budget.
+
 ## 0.15.0
 
 - Claude Code and Codex can announce a newer stable release at session start and show the upgrade command for your installation. To opt in when upgrading from 0.14.0 with uv, run `uv tool upgrade cortex-claude && cortex-claude setup --update-notices`. With pip, upgrade in the environment where you installed Cortex and then run `cortex-claude setup --update-notices`. The background check contacts PyPI at most once a day, and each release is announced once across both clients.
