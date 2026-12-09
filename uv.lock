@@ -257,7 +257,7 @@ wheels = [
 
 [[package]]
 name = "cortex-claude"
-version = "0.16.0.dev0"
+version = "0.16.0"
 source = { editable = "." }
 dependencies = [
     { name = "mcp" },
