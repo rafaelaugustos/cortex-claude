@@ -13,6 +13,7 @@ from cortex_claude.learning.config import LearningConfig
 from cortex_claude.learning.extraction import Observation, normalize, terms
 from cortex_claude.learning.policy import applies, changed, clean_conditions, condition_key, describe_conditions, snapshot
 from cortex_claude.learning.schema import upgrade
+from cortex_claude.learning.retention import RetentionPolicy, strength, touch
 from cortex_claude.learning.semantic import SemanticClient, compatible, cosine
 from cortex_claude.learning.selection import acknowledgement, already_supplied, usefulness, record_selection
 from cortex_claude.learning.conflicts import blocked_ids, detect, open_conflict, settle_replacement
@@ -79,6 +80,7 @@ class LearningStore:
     def __init__(self, home: Path, config: LearningConfig | None = None, semantic: SemanticClient | None = None):
         self.home = home
         self.semantic = semantic
+        self.retention = RetentionPolicy.load(home)
         self.config = config or LearningConfig.load(home)
         home.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(home / "learning.db", timeout=2)
@@ -93,6 +95,12 @@ class LearningStore:
                 if not row or row[0] not in {"1", "2", "3", "4", "5"}:
                     self.conn.close()
                     raise ValueError("Unsupported learning database version")
+                features = self.conn.execute("SELECT value FROM learning_meta WHERE key='storage_features'").fetchone()
+                if row[0] == '5' and features and features[0] == 'retention-v1':
+                    if self.conn.execute("SELECT 1 FROM prompt_replies WHERE expires_at<=? LIMIT 1", (int(time.time()),)).fetchone():
+                        with self.conn:
+                            self.conn.execute("DELETE FROM prompt_replies WHERE expires_at<=?", (int(time.time()),))
+                    return
             self.conn.executescript(_SCHEMA)
             upgrade(self.conn)
         except Exception:
@@ -126,7 +134,8 @@ class LearningStore:
                 self.conn.execute("DELETE FROM project_deliveries WHERE session_id=?", (sid,))
                 self.conn.execute("UPDATE sessions SET injected_tokens=0, detail_tokens=0 WHERE id=?", (sid,))
             # Session receipts are ephemeral. Evidence remains durable.
-            self.conn.execute("DELETE FROM sessions WHERE last_seen < ?", (time.time() - 30 * 86400,))
+            if self.conn.execute("DELETE FROM sessions WHERE last_seen < ?", (time.time() - 30 * 86400,)).rowcount:
+                self.conn.execute("DELETE FROM tool_coverage WHERE session_id NOT IN (SELECT id FROM sessions)")
         return sid
 
     def current_session(self, cwd: str) -> str | None:
@@ -329,8 +338,8 @@ class LearningStore:
         origin = context_origin(cwd)
         # Apply origin and state gates before lexical OR semantic ranking.
         rows = self.conn.execute(
-            "SELECT l.*,COUNT(e.lesson_id) AS confirmations,v.vector FROM lessons l "
-            "LEFT JOIN evidence e ON e.lesson_id=l.id "
+            "SELECT l.*,COUNT(e.lesson_id) AS confirmations,v.vector,u.last_used,u.uses,u.dormant_at FROM lessons l "
+            "LEFT JOIN memory_use u ON u.kind='lesson' AND u.id=l.id LEFT JOIN evidence e ON e.lesson_id=l.id "
             "LEFT JOIN lesson_vectors v ON v.lesson_id=l.id AND v.model=? "
             "WHERE l.state IN ('active','candidate') AND (l.kind!='experience' OR l.validation='passed') "
             "AND (l.state='active' OR EXISTS (SELECT 1 FROM evidence x WHERE x.lesson_id=l.id AND x.origin=?)) "
@@ -340,7 +349,7 @@ class LearningStore:
         candidates = []
         for row in rows:
             conditions = json.loads(row["conditions"])
-            if not applies(conditions, query):
+            if (self.retention.enabled and row["dormant_at"] is not None) or not applies(conditions, query):
                 continue
             lexical = terms(row["content"] + " " + row["triggers"])
             overlap = len(words & lexical)
@@ -352,6 +361,8 @@ class LearningStore:
             score = overlap / max(len(lexical), 1) + min(row["confirmations"], 5) * .03
             score += max(0, semantic) * .4 + (.1 if row["state"] == "active" else 0)
             score += .4 if conditions else 0
+            if self.retention.enabled:
+                score *= strength(max(row["updated_at"],row["last_used"] or 0), row["uses"] or 0, time.time(), self.retention.half_life_days)
             utility = usefulness(self, row["id"], query)
             candidates.append({**dict(row), "score": score * utility["factor"], "utility": utility, "conditions_data": conditions})
         # Specific rules override a generic preference only for matching tasks.
@@ -385,9 +396,6 @@ class LearningStore:
                                            (sid, request_id)).fetchone()
                 if cached:
                     return json.loads(cached[0])
-            if sid:
-                spent = self.conn.execute("SELECT injected_tokens+detail_tokens FROM sessions WHERE id=?", (sid,)).fetchone()[0]
-                limit = min(limit, max(0, self.config.max_session_tokens - spent))
             for lid in already_known or []:
                 if sid:
                     self.conn.execute("INSERT OR IGNORE INTO deliveries VALUES (?,?)", (sid, lid))
@@ -395,9 +403,16 @@ class LearningStore:
             blocked = blocked_ids(self)
             from cortex_claude.learning.tasks import resume_candidate
             checkpoint = resume_candidate(self, query, cwd, sid)
+            from cortex_claude.learning.selection import multifile
+            complex_task = checkpoint is not None or multifile(query)
+            if max_tokens is None and complex_task and self.config.complex_context_tokens:
+                limit = self.config.complex_context_tokens
+            if sid:
+                spent = self.conn.execute("SELECT injected_tokens+detail_tokens FROM sessions WHERE id=?", (sid,)).fetchone()[0]
+                limit = min(limit, max(0, self.config.max_session_tokens - spent))
             # Short or weakly matched tasks get a smaller automatic budget.
             # An explicit recall budget remains under the caller's control.
-            if max_tokens is None and not checkpoint and (len(terms(query)) < 3 or (candidates and candidates[0]["score"] < .3)):
+            if max_tokens is None and not complex_task and (len(terms(query)) < 3 or (candidates and candidates[0]["score"] < .3)):
                 limit = min(limit, 96)
             if checkpoint and count_tokens(prefix + checkpoint["line"] + suffix) <= limit:
                 lines.append(checkpoint["line"])
@@ -409,6 +424,7 @@ class LearningStore:
                     record_selection(self, sid, row["id"], reason)
                     continue
                 if sid and self.conn.execute("SELECT 1 FROM deliveries WHERE session_id=? AND lesson_id=?", (sid, row["id"])).fetchone():
+                    record_selection(self, sid, row["id"], "already-delivered")
                     skipped += count_tokens(row["content"])
                     continue
                 label = "shared" if row["state"] == "active" else "this context"
@@ -419,10 +435,13 @@ class LearningStore:
                     qualifiers += "; tested; details: cortex_learn action=read"
                 line = f"- {row['id']} ({label}{update}{qualifiers}): {row['content']}"
                 if count_tokens(prefix + "\n".join([*lines, line]) + suffix) > limit:
+                    record_selection(self, sid, row["id"], "token-budget")
                     continue  # A long candidate must not hide a shorter one.
                 lines.append(line)
                 selected.append(row["id"])
                 record_selection(self, sid, row["id"], "delivered")
+                if sid:
+                    touch(self.conn, "lesson", row["id"])
                 if len(selected) >= self.config.max_items:
                     break
             from cortex_claude.learning.projects import project_context
@@ -434,6 +453,10 @@ class LearningStore:
             context = prefix + "\n".join(lines) + suffix if lines else ""
             used = count_tokens(context)
             if sid:
+                if project and project.get("note_id"):
+                    touch(self.conn, "note", project["note_id"])
+                if checkpoint:
+                    touch(self.conn, "task", checkpoint["id"])
                 if project:
                     self.conn.execute("INSERT OR REPLACE INTO project_deliveries VALUES (?,?,?)", (sid, project["origin"], project["revision"]))
                 if checkpoint:
@@ -503,10 +526,12 @@ class LearningStore:
                 "selection": {r[0]: r[1] for r in self.conn.execute("SELECT reason,SUM(count) FROM selection_events GROUP BY reason")},
                 "feedback": {r[0]: r[1] for r in self.conn.execute("SELECT assessment,COUNT(*) FROM feedback GROUP BY assessment")},
                 "reads": dict(self.conn.execute("SELECT COALESCE(SUM(full_reads),0) AS full,COALESCE(SUM(delta_reads),0) AS delta,COALESCE(SUM(unchanged_reads),0) AS unchanged,COALESCE(SUM(emitted_tokens),0) AS emitted_tokens,COALESCE(SUM(avoided_tokens),0) AS avoided_tokens FROM read_metrics").fetchone()),
+                "read_coverage": {row[0]: row[1] for row in self.conn.execute("SELECT category,COUNT(*) FROM tool_coverage GROUP BY category")},
                 "tasks_open": self.conn.execute("SELECT COUNT(*) FROM work_items WHERE state='open' AND expires_at>?", (time.time(),)).fetchone()[0],
                 "injected_tokens": totals[0], "repeat_tokens_avoided": totals[1],
                 "max_context_tokens": self.config.max_context_tokens,
                 "max_session_tokens": self.config.max_session_tokens,
+                "complex_context_tokens": self.config.complex_context_tokens or self.config.max_context_tokens,
                 "detail_tokens": self.conn.execute("SELECT COALESCE(SUM(detail_tokens),0) FROM sessions").fetchone()[0],
                 "semantic_model": self.config.semantic_model,
                 "semantic_status": semantic_status,

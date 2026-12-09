@@ -148,6 +148,24 @@ To use a restored directory, stop clients and the two Cortex services, preserve 
 
 On macOS, launchd restarts a failed daemon/dashboard and starts them after user login. To stop automatic services, use `launchctl bootout gui/UID/com.cortexclaude.daemon` and the corresponding `.web` label (replace `UID` with `id -u`); retain the plists to re-enable with `launchctl bootstrap`. This does not promise operation before login or recovery of input that never reached a hook. A local backup does not protect against losing the computer or its disk; configure `reliability.mirror_directory` to an existing external/synchronized directory for a second copy. No system guarantees complete semantic recall or 100% availability.
 
+### Forgetting and recovering memories
+
+Cortex lowers the retrieval priority of unused observations. With the default policy the daily maintenance pass retires an unused archive memory, inferred lesson or project note after 90 days. Reuse extends that window by three days per reinforcement, up to 30 extra days. An explicit user rule, an open lesson conflict or a manually pinned item is protected from automatic deletion. A work checkpoint has a separate 14-day freshness window. Its source files still need verification when they change.
+
+Retired items leave automatic context immediately. The first maintenance pass that retires an item starts a fresh 30-day recovery window, including after an upgrade. A later pass removes expired items and their derived search entries. Existing backups retain their contents until backup rotation. Inspect retired IDs, revive an item, or pin it from the CLI.
+
+```sh
+cortex-claude retention status
+cortex-claude retention list
+cortex-claude retention revive lesson <lesson-id>
+cortex-claude retention pin archive <memory-id> --scope global
+cortex-claude retention unpin archive <memory-id> --scope global
+```
+
+The optional `retention` section in `~/.cortex-claude/config.json` accepts `enabled`, `idle_days`, `grace_days` and `half_life_days`. The default learning ranking half-life is 30 days. Set `enabled` to `false` to suspend automatic retirement and deletion. To try a different prompt budget for a task spanning multiple files or resuming a checkpoint, set `learning.complex_context_tokens`. Its default follows `learning.max_context_tokens` (180). The session cap still applies.
+
+The daemon migrates pending operations and completion receipts into `recovery/queue.db`. Each import batch commits before removing its legacy files. Run `cortex-claude recovery migrate-queue` to finish a migration explicitly. The evaluation dashboard reports Claude and Codex input, output, cache reads and cache writes separately. `cortex-claude learning import-codex` backfills provider counters for local Codex threads already observed by Cortex.
+
 ## Key Features
 
 - **Progressive recall** &mdash; 3 layers (facts &rarr; summaries &rarr; full content), stops at the cheapest sufficient layer

@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from pathlib import Path
 
-from cortex_claude.code import EXTENSION_TO_LANGUAGE, extract_symbols, is_supported_path
+from cortex_claude.code import extract_symbols, is_supported_path
 from cortex_claude.code.facts import symbols_to_facts
 from cortex_claude.core.engine import CortexEngine
 from cortex_claude.storage import FactRepository
@@ -136,6 +137,21 @@ async def handle_code(
 _SKIP_DIRS = {"node_modules", "__pycache__", "dist", "build", ".venv", "venv", "target", ".git"}
 
 
+def _source_files(target: Path, recursive: bool, limit: int | None) -> tuple[list[Path], bool]:
+    if target.is_file():
+        return ([target] if is_supported_path(target) else []), False
+    files = []
+    for folder, dirs, names in os.walk(target, followlinks=False):
+        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d not in _SKIP_DIRS) if recursive else []
+        for name in sorted(names):
+            f = Path(folder) / name
+            if not name.startswith(".") and is_supported_path(f) and not f.is_symlink():
+                if limit is not None and len(files) >= limit:
+                    return files, True
+                files.append(f)
+    return files, False
+
+
 async def handle_index_code(
     engine: CortexEngine,
     cwd: str,
@@ -148,22 +164,7 @@ async def handle_index_code(
     if not target.exists():
         return f"path not found: {target}"
 
-    if target.is_file():
-        files = [target] if is_supported_path(target) else []
-    else:
-        files = []
-        glob_fn = target.rglob if recursive else target.glob
-        for ext in EXTENSION_TO_LANGUAGE:
-            files.extend(glob_fn(f"*{ext}"))
-        files = [
-            f for f in files
-            if not any(part.startswith(".") or part in _SKIP_DIRS for part in f.parts)
-        ]
-
-    truncated = False
-    if max_files is not None and len(files) > max_files:
-        files = files[:max_files]
-        truncated = True
+    files, truncated = await asyncio.to_thread(_source_files, target, recursive, max_files)
 
     if not files:
         return f"no supported code files found at {target}"
@@ -201,8 +202,9 @@ async def handle_index_code(
             fact.scope = write_scope
         # Re-indexing an edited file must not accumulate stale facts for
         # symbols that were removed or renamed since the last index.
-        repo.delete_by_source_file(conn, write_scope, str(f))
-        repo.save_batch(conn, facts)
+        with conn:
+            repo.delete_by_source_file(conn, write_scope, str(f), commit=False)
+            repo.save_batch(conn, facts, commit=False)
 
         total_symbols += len(symbols)
         total_facts += len(facts)

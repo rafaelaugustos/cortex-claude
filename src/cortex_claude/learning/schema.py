@@ -49,6 +49,7 @@ def upgrade(conn: sqlite3.Connection) -> None:
             "CREATE TABLE IF NOT EXISTS project_deliveries (session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, origin TEXT NOT NULL REFERENCES project_profiles(origin) ON DELETE CASCADE, revision INTEGER NOT NULL, PRIMARY KEY(session_id,origin))",
             "CREATE TABLE IF NOT EXISTS automatic_checkpoints (session_id TEXT NOT NULL, origin TEXT NOT NULL, client TEXT NOT NULL, task_id TEXT NOT NULL, goal TEXT NOT NULL, last_message TEXT NOT NULL, files TEXT NOT NULL, event_at REAL NOT NULL, event_id TEXT NOT NULL, PRIMARY KEY(session_id,origin))",
             "CREATE TABLE IF NOT EXISTS durable_writes (id INTEGER PRIMARY KEY CHECK(id=1), saved_at REAL NOT NULL, kind TEXT NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS memory_use(kind TEXT NOT NULL,id TEXT NOT NULL,last_used REAL NOT NULL DEFAULT 0,uses INTEGER NOT NULL DEFAULT 0,dormant_at REAL,pinned INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(kind,id)) WITHOUT ROWID",
             "CREATE TABLE IF NOT EXISTS prompt_replies (session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, request_id TEXT NOT NULL, result TEXT NOT NULL, expires_at INTEGER NOT NULL, PRIMARY KEY(session_id,request_id))",
             "CREATE INDEX IF NOT EXISTS prompt_replies_expiry ON prompt_replies(expires_at)",
         ):
@@ -58,6 +59,23 @@ def upgrade(conn: sqlite3.Connection) -> None:
         for table in ('lessons', 'project_profiles', 'project_notes', 'work_items'):
             for event in ('INSERT', 'UPDATE', 'DELETE'):
                 conn.execute(f"CREATE TRIGGER IF NOT EXISTS audit_{table}_{event.lower()} AFTER {event} ON {table} BEGIN UPDATE durable_writes SET saved_at=(julianday('now')-2440587.5)*86400,kind='{table}' WHERE id=1; END")
+        for kind, table in (('lesson','lessons'), ('task','work_items'), ('note','project_notes')):
+            conn.execute(f"CREATE TRIGGER IF NOT EXISTS retention_{table}_delete AFTER DELETE ON {table} BEGIN DELETE FROM memory_use WHERE kind='{kind}' AND id=OLD.id; END")
+            conn.execute(f"CREATE TRIGGER IF NOT EXISTS retention_{table}_edit AFTER UPDATE OF updated_at ON {table} WHEN NEW.updated_at>OLD.updated_at BEGIN UPDATE memory_use SET dormant_at=NULL WHERE kind='{kind}' AND id=NEW.id; END")
+        conn.execute("CREATE INDEX IF NOT EXISTS project_notes_origin ON project_notes(origin,updated_at)")
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='project_notes_fts'").fetchone():
+            conn.execute("""CREATE VIRTUAL TABLE project_notes_fts USING fts5(content,content='project_notes',content_rowid='rowid')""")
+            conn.execute("""CREATE TRIGGER notes_fts_insert AFTER INSERT ON project_notes BEGIN
+                INSERT INTO project_notes_fts(rowid,content) VALUES(new.rowid,new.content); END""")
+            conn.execute("""CREATE TRIGGER notes_fts_delete AFTER DELETE ON project_notes BEGIN
+                INSERT INTO project_notes_fts(project_notes_fts,rowid,content) VALUES('delete',old.rowid,old.content); END""")
+            conn.execute("""CREATE TRIGGER notes_fts_update AFTER UPDATE OF content ON project_notes BEGIN
+                INSERT INTO project_notes_fts(project_notes_fts,rowid,content) VALUES('delete',old.rowid,old.content);
+                INSERT INTO project_notes_fts(rowid,content) VALUES(new.rowid,new.content); END""")
+            conn.execute("INSERT INTO project_notes_fts(project_notes_fts) VALUES('rebuild')")
+        conn.execute("""CREATE TABLE IF NOT EXISTS tool_coverage(session_id TEXT NOT NULL,event_id TEXT NOT NULL,
+            category TEXT NOT NULL,PRIMARY KEY(session_id,event_id)) WITHOUT ROWID""")
+        conn.execute("INSERT OR REPLACE INTO learning_meta VALUES('storage_features','retention-v1')")
         conn.execute("UPDATE learning_meta SET value='5' WHERE key='schema_version'")
         conn.commit()
     except Exception:

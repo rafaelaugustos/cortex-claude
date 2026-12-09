@@ -9,7 +9,7 @@ from cortex_claude.reliability.events import apply
 from cortex_claude.reliability.files import lock
 from cortex_claude.reliability.health import report
 from cortex_claude.reliability.hook_input import MAX_HOOK_INPUT_BYTES
-from cortex_claude.reliability.queue import drain, pending
+from cortex_claude.reliability.queue import drain, pending, stats
 
 
 @pytest.fixture
@@ -47,11 +47,11 @@ def test_large_valid_event_is_normalized_and_durably_queued(memory, client, char
         data = jobs[0]['payload']['data']
         assert data['client'] == client
         assert data['tool_response'] == {'stdout': '3 passed', 'exit_code': 0, 'interrupted': False}
-        stored = (memory / 'recovery/pending' / f"{jobs[0]['id']}.json").read_text()
+        stored = json.dumps(jobs[0])
         assert 'PRIVATE_SENTINEL' not in stored and len(stored) < 2000
     assert drain(memory, lambda job: apply(memory, job))['processed'] == 1
     assert not pending(memory)
-    assert len(list((memory / 'recovery/receipts').glob('*.json'))) == 1
+    assert stats(memory)['receipts'] == 1
 
 
 @pytest.mark.parametrize('client', ['claude', 'codex'])
@@ -74,7 +74,7 @@ def test_rejected_input_reports_stage_without_persisting_private_data(memory, cl
     assert 'não foi salvo' in message
     assert '8 MiB' in message if case == 'oversized' else expected_type in message
     assert not pending(memory)
-    assert not list((memory / 'recovery/receipts').glob('*.json'))
+    assert not stats(memory)['receipts']
     diagnostic = json.loads((memory / 'recovery/hook-error.json').read_text())
     assert diagnostic['stage'] == expected_stage and diagnostic['type'] == expected_type
     assert diagnostic['client'] == client and diagnostic['event'] == 'PostToolUse'

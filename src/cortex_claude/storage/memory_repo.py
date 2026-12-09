@@ -71,14 +71,16 @@ class MemoryRepository:
         self,
         conn: sqlite3.Connection,
         embedding: np.ndarray,
-        limit: int = 10,
+        limit: int = 10, *, active_only: bool = False,
     ) -> list[tuple[str, float]]:
         embedding_blob = embedding.astype(np.float32).tobytes()
+        active_ids = (" AND id IN (SELECT m.id FROM memories m LEFT JOIN archive_retention r "
+                      "ON r.memory_id=m.id WHERE r.dormant_at IS NULL)") if active_only else ""
         rows = conn.execute(
-            """
+            f"""
             SELECT id, distance
             FROM memory_vectors
-            WHERE embedding MATCH ?
+            WHERE embedding MATCH ? {active_ids}
             ORDER BY distance
             LIMIT ?
             """,
@@ -88,16 +90,15 @@ class MemoryRepository:
         return [(row[0], 1.0 - (row[1] ** 2) / 2.0) for row in rows]
 
     def update_accessed(self, conn: sqlite3.Connection, memory_id: str) -> None:
+        self.touch_delivered(conn, [memory_id])
+
+    def touch_delivered(self, conn: sqlite3.Connection, memory_ids) -> None:
         now = int(time.time() * 1000)
-        conn.execute(
-            """
-            UPDATE memories
-            SET accessed_at = ?, access_count = access_count + 1
-            WHERE id = ?
-            """,
-            (now, memory_id),
-        )
-        conn.commit()
+        ids = [(ident,) for ident in set(memory_ids) if ident]
+        with conn:
+            conn.executemany("UPDATE memories SET accessed_at=?, access_count=access_count+1 WHERE id=?",
+                             [(now, ident) for (ident,) in ids])
+            conn.executemany("UPDATE archive_retention SET dormant_at=NULL WHERE memory_id=?", ids)
 
     def delete(self, conn: sqlite3.Connection, memory_id: str, commit: bool = True) -> int | None:
         """Delete a memory and its vector. Returns the cluster_id it belonged
@@ -117,15 +118,17 @@ class MemoryRepository:
         self,
         conn: sqlite3.Connection,
         query: str,
-        limit: int = 10,
+        limit: int = 10, *, active_only: bool = False,
     ) -> list[str]:
+        eligible = (" AND NOT EXISTS (SELECT 1 FROM archive_retention r WHERE r.memory_id=m.id "
+                    "AND r.dormant_at IS NOT NULL)") if active_only else ""
         try:
             rows = conn.execute(
-                """
+                f"""
                 SELECT m.id
                 FROM memories_fts f
                 JOIN memories m ON m.rowid = f.rowid
-                WHERE memories_fts MATCH ?
+                WHERE memories_fts MATCH ? {eligible}
                 ORDER BY rank
                 LIMIT ?
                 """,

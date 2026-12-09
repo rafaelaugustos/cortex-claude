@@ -6,6 +6,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+from cortex_claude.reliability.queue import stats as queue_stats
+
 import pytest
 
 from cortex_claude import daemon as daemon_module
@@ -73,7 +75,7 @@ async def test_installed_command_returns_same_context_without_loading_store(home
         sid = client + ":example"
         assert store.conn.execute("SELECT origin FROM sessions WHERE id=?", (sid,)).fetchone()[0] == str(home / "project")
         assert store.conn.execute("SELECT count(*) FROM deliveries WHERE session_id=?", (sid,)).fetchone()[0] == 1
-    assert len(list((home / "recovery/receipts").glob("*.json"))) == 4
+    assert queue_stats(home)["receipts"] == 4
 
 
 @pytest.mark.asyncio
@@ -113,7 +115,7 @@ async def test_lost_response_after_durable_delivery_replays_reply_once(home, fau
             store.conn.execute("UPDATE prompt_replies SET expires_at=0")
     with LearningStore(home) as store:
         assert store.conn.execute("SELECT count(*) FROM prompt_replies").fetchone()[0] == 0
-    assert len(list((home / "recovery/receipts").glob("*.json"))) == 1
+    assert queue_stats(home)["receipts"] == 1
 
 
 @pytest.mark.asyncio
@@ -136,7 +138,7 @@ async def test_older_busy_and_oversized_transport_requests_use_local_hook(home):
         assert await invoke(home, sid="previous-version") == first
         assert await invoke(home, sid="large", transcript_path="x" * MAX_DAEMON_REQUEST) == first
     assert calls == ["prompt_hook", "prompt_hook"]
-    assert len(list((home / "recovery/receipts").glob("*.json"))) == 3
+    assert queue_stats(home)["receipts"] == 3
 
 
 @pytest.mark.asyncio
@@ -150,4 +152,4 @@ async def test_concurrent_attempts_share_one_delivery_and_one_event(home):
     with LearningStore(home) as store:
         assert store.conn.execute("SELECT count(*) FROM deliveries").fetchone()[0] == 1
         assert store.conn.execute("SELECT count(*) FROM prompt_replies").fetchone()[0] == 1
-    assert len(list((home / "recovery/receipts").glob("*.json"))) == 1
+    assert queue_stats(home)["receipts"] == 1

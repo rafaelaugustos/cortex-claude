@@ -41,6 +41,10 @@ def terms(text: str) -> set[str]:
     return {_ALIASES.get(w, w) for w in normalize(text).split() if w not in _STOP and len(w) > 1}
 
 
+def search_spellings(words: set[str]) -> set[str]:
+    return words | {word for word, normalized in _ALIASES.items() if normalized in words}
+
+
 @dataclass
 class Observation:
     content: str

@@ -29,8 +29,9 @@ def command(args, **kwargs):
 
 def version() -> str:
     expected = tomllib.loads((ROOT / 'pyproject.toml').read_text())['project']['version']
-    assert json.loads((FRONTEND / 'package.json').read_text())['version'] == expected
-    assert json.loads((FRONTEND / 'package-lock.json').read_text())['version'] == expected
+    frontend_version = expected.replace('.dev', '-dev.')
+    assert json.loads((FRONTEND / 'package.json').read_text())['version'] == frontend_version
+    assert json.loads((FRONTEND / 'package-lock.json').read_text())['version'] == frontend_version
     assert f'__version__ = "{expected}"' in (ROOT / 'src/cortex_claude/__init__.py').read_text()
     locked = tomllib.loads((ROOT / 'uv.lock').read_text())
     assert next(p['version'] for p in locked['package'] if p['name'] == 'cortex-claude') == expected

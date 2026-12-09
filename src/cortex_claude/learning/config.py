@@ -11,6 +11,7 @@ class LearningConfig:
     confirmations: int = 3
     min_contexts: int = 2
     max_context_tokens: int = 180
+    complex_context_tokens: int | None = None
     max_session_tokens: int = 600
     max_lesson_tokens: int = 80
     max_items: int = 5
@@ -41,7 +42,7 @@ class LearningConfig:
                 setattr(config, field, raw[field])
         for field, upper in {
             "confirmations": 100, "min_contexts": 100,
-            "max_context_tokens": 2000, "max_session_tokens": 20000,
+            "max_context_tokens": 2000, "complex_context_tokens": 2000, "max_session_tokens": 20000,
             "max_lesson_tokens": 300, "max_items": 20,
             "semantic_timeout_ms": 1000, "max_detail_tokens": 4000,
             "experience_ttl_days": 3650,

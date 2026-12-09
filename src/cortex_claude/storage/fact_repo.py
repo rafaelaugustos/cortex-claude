@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import sqlite3
 
 from cortex_claude.models.fact import Fact
@@ -108,53 +109,29 @@ class FactRepository:
         topic: str,
         relation: str | None = None,
         limit: int = 20,
-        scope: str | None = None,
+        scope: str | None = None, *, active_only: bool = False,
     ) -> list[Fact]:
-        topic_lower = f"%{topic.lower()}%"
-
-        if relation and scope:
-            rows = conn.execute(
-                """
-                SELECT * FROM facts
-                WHERE (LOWER(subject) LIKE ? OR LOWER(object) LIKE ?)
-                AND LOWER(relation) = ? AND scope = ?
-                ORDER BY confidence DESC
-                LIMIT ?
-                """,
-                (topic_lower, topic_lower, relation.lower(), scope, limit),
-            ).fetchall()
-        elif relation:
-            rows = conn.execute(
-                """
-                SELECT * FROM facts
-                WHERE (LOWER(subject) LIKE ? OR LOWER(object) LIKE ?)
-                AND LOWER(relation) = ?
-                ORDER BY confidence DESC
-                LIMIT ?
-                """,
-                (topic_lower, topic_lower, relation.lower(), limit),
-            ).fetchall()
-        elif scope:
-            rows = conn.execute(
-                """
-                SELECT * FROM facts
-                WHERE (LOWER(subject) LIKE ? OR LOWER(object) LIKE ?) AND scope = ?
-                ORDER BY confidence DESC
-                LIMIT ?
-                """,
-                (topic_lower, topic_lower, scope, limit),
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                """
-                SELECT * FROM facts
-                WHERE LOWER(subject) LIKE ? OR LOWER(object) LIKE ?
-                ORDER BY confidence DESC
-                LIMIT ?
-                """,
-                (topic_lower, topic_lower, limit),
-            ).fetchall()
-
+        pattern = f"%{topic.lower()}%"
+        conditions = ["(LOWER(subject) LIKE ? OR LOWER(object) LIKE ?)"]
+        params = [pattern, pattern]
+        if active_only:
+            conditions.append("NOT EXISTS (SELECT 1 FROM archive_retention r WHERE r.memory_id=facts.source_memory_id AND r.dormant_at IS NOT NULL)")
+        # Short/wildcard-only queries retain the legacy substring semantics.
+        table = "facts"
+        if re.search(r"[^%_]{3}", topic) and conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='facts_fts'").fetchone():
+            table = "facts NOT INDEXED"  # Primary-key probes for the matching FTS rowids.
+            conditions.append("""rowid IN (SELECT rowid FROM facts_fts WHERE subject LIKE ?
+                                 UNION SELECT rowid FROM facts_fts WHERE object LIKE ?)""")
+            params.extend((pattern, pattern))
+        if relation:
+            conditions.append("LOWER(relation)=?")
+            params.append(relation.lower())
+        if scope:
+            conditions.append("scope=?")
+            params.append(scope)
+        sql = f"SELECT * FROM {table} WHERE " + " AND ".join(conditions) + " ORDER BY confidence DESC,rowid LIMIT ?"
+        rows = conn.execute(sql, (*params, limit)).fetchall()
         return [self._row_to_fact(row) for row in rows]
 
     def search_by_memory(self, conn: sqlite3.Connection, memory_id: str) -> list[Fact]:
@@ -172,7 +149,7 @@ class FactRepository:
             conn.commit()
         return cursor.rowcount
 
-    def delete_by_source_file(self, conn: sqlite3.Connection, scope: str, path: str) -> int:
+    def delete_by_source_file(self, conn: sqlite3.Connection, scope: str, path: str, commit: bool = True) -> int:
         """Delete all code-graph facts for symbols defined in `path`.
 
         Code facts have source_memory_id=NULL, so the only way to identify
@@ -185,9 +162,10 @@ class FactRepository:
         subject is `path:name` rather than a bare symbol name (see
         code/facts.py::symbols_to_facts).
         """
+        pattern = path.replace("!", "!!").replace("%", "!%").replace("_", "!_") + ":%"
         subjects = conn.execute(
-            "SELECT DISTINCT subject FROM facts WHERE scope = ? AND relation = 'defined_in' AND object LIKE ?",
-            (scope, f"{path}:%"),
+            "SELECT DISTINCT subject FROM facts WHERE scope = ? AND source_memory_id IS NULL AND relation = 'defined_in' AND object LIKE ? ESCAPE '!'",
+            (scope, pattern),
         ).fetchall()
         subject_names = [row[0] for row in subjects]
 
@@ -195,18 +173,19 @@ class FactRepository:
         if subject_names:
             placeholders = ",".join("?" for _ in subject_names)
             cursor = conn.execute(
-                f"DELETE FROM facts WHERE scope = ? AND subject IN ({placeholders})",
+                f"DELETE FROM facts WHERE scope = ? AND source_memory_id IS NULL AND subject IN ({placeholders})",
                 (scope, *subject_names),
             )
             deleted += cursor.rowcount
 
         cursor = conn.execute(
-            "DELETE FROM facts WHERE scope = ? AND relation = 'calls_from' AND subject LIKE ?",
-            (scope, f"{path}:%"),
+            "DELETE FROM facts WHERE scope = ? AND source_memory_id IS NULL AND relation = 'calls_from' AND subject LIKE ? ESCAPE '!'",
+            (scope, pattern),
         )
         deleted += cursor.rowcount
 
-        conn.commit()
+        if commit:
+            conn.commit()
         return deleted
 
     def count(self, conn: sqlite3.Connection) -> int:

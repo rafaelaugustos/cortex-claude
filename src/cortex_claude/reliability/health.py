@@ -13,7 +13,7 @@ from cortex_claude import __version__
 from cortex_claude.reliability.backups import snapshots
 from cortex_claude.reliability.config import RecoveryConfig
 from cortex_claude.reliability.files import read_json
-from cortex_claude.reliability.queue import pending
+from cortex_claude.reliability.queue import stats as queue_stats
 from cortex_claude.reliability.services import status as service_status
 from cortex_claude.reliability.diagnostics import history, identity
 
@@ -44,8 +44,10 @@ def report(home: Path) -> dict:
     except (ValueError, OSError):
         current = {}
         issues.append('O registro de recuperação não pôde ser lido.')
-    jobs = pending(home)
-    failures = [job for job in jobs if job['error']]
+    queue = queue_stats(home)
+    failures = queue['failures']
+    if queue['import_pending']:
+        issues.append('A fila anterior está sendo importada.')
     daemon = ping(home)
     if daemon.get('status') != 'running':
         issues.append('O serviço de memória está indisponível.')
@@ -73,7 +75,7 @@ def report(home: Path) -> dict:
     if config.auto_backup and (not backups or time.time() - backups[0]['created_at'] > config.backup_interval_hours * 7200):
         issues.append('Ainda não há um backup automático recente e verificado.')
     if failures:
-        issues.append(f'{len(failures)} operações aguardam nova tentativa após falhas.')
+        issues.append(f'{failures} operações aguardam nova tentativa após falhas.')
     if current.get('backup_error'):
         issues.append('A última tentativa de backup falhou. As cópias anteriores foram preservadas.')
     disk = shutil.disk_usage(home if home.exists() else home.parent)
@@ -115,8 +117,7 @@ def report(home: Path) -> dict:
             'diagnostics': history(home), 'self_test': probe, 'hook_error': hook_error,
             'daemon': {'running': daemon.get('status') == 'running', 'semantic': daemon.get('semantic', 'unavailable')},
             'last_saved_at': saved_at, 'last_processed_at': current.get('last_applied_at'), 'heartbeat_at': current.get('heartbeat_at'),
-            'queue': {'pending': len(jobs), 'failures': len(failures), 'oldest_at': jobs[0]['created_at'] if jobs else None,
-                      'items': [{key: job[key] for key in ('id', 'kind', 'attempts', 'error', 'created_at', 'next_attempt')} for job in jobs[:25]]},
+            'queue': queue,
             'backups': backups, 'last_restore_test_at': current.get('last_restore_test_at'),
             'policy': {'auto_backup': config.auto_backup, 'interval_hours': config.backup_interval_hours, 'keep': config.backup_keep,
                        'mirror_configured': bool(config.mirror_directory), 'auto_checkpoints': config.auto_checkpoints},

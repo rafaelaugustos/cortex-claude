@@ -7,6 +7,9 @@ def main() -> None:
     if cmd == "hook":
         from cortex_claude.hooks import run_hook
         run_hook(sys.argv[2] if len(sys.argv) > 2 else "", client=sys.argv[3] if len(sys.argv) > 3 else 'claude')
+    elif cmd == 'retention':
+        from cortex_claude.learning.retention import cli
+        cli(sys.argv[2:])
     elif cmd == 'recovery':
         from cortex_claude.reliability.cli import main as recovery_main
         recovery_main(sys.argv[2:])

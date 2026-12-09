@@ -257,6 +257,9 @@ class CortexDaemon:
         code-graph facts (relation='defined_in'), this is a no-op — the
         existing incremental Read/Edit indexing keeps it fresh from there.
         """
+        root = Path(cwd).resolve()
+        if root == Path.home() or root == Path(root.anchor):
+            return {"skipped": "outside-project"}
         self._schedule_project_profile(cwd)
         scope = self._engine._scope_manager.auto_project_scope(cwd)
 
@@ -359,8 +362,9 @@ class CortexDaemon:
         repo = FactRepository()
         # Prevent stale facts from accumulating across repeated auto-index
         # runs (this path fires on every Read/Edit of a code file).
-        repo.delete_by_source_file(conn, write_scope, str(path))
-        repo.save_batch(conn, facts)
+        with conn:
+            repo.delete_by_source_file(conn, write_scope, str(path), commit=False)
+            repo.save_batch(conn, facts, commit=False)
 
         self._known_symbols_cache.pop(write_scope, None)
 
@@ -531,18 +535,29 @@ class CortexDaemon:
         last_cleanup = 0
         last_diagnostic = 0
         while not self._stopping.is_set():
+            delay = 2.0
             try:
-                with LearningStore(CORTEX_HOME):
-                    pass
-                await asyncio.to_thread(drain, CORTEX_HOME, handler, seconds=2)
+                cleanup_due = time.time() - last_cleanup > 3600
+                if cleanup_due:
+                    def prepare_store():
+                        with LearningStore(CORTEX_HOME):
+                            pass
+                    await asyncio.to_thread(prepare_store)
+                    await asyncio.to_thread(prune_receipts, CORTEX_HOME)
+                result = await asyncio.to_thread(drain, CORTEX_HOME, handler, limit=100, seconds=2)
+                if result['processed'] or result.get('importing'):
+                    delay = .05
                 await asyncio.to_thread(state, CORTEX_HOME, heartbeat_at=time.time())
                 current = read_json(CORTEX_HOME / 'recovery' / 'state.json')
                 if due(CORTEX_HOME) and time.time() - current.get('last_backup_attempt', 0) > 300:
                     await asyncio.to_thread(state, CORTEX_HOME, last_backup_attempt=time.time())
-                    result = await asyncio.to_thread(create, CORTEX_HOME, reason='scheduled')
-                    await asyncio.to_thread(test_restore, CORTEX_HOME, result['id'])
-                if time.time() - last_cleanup > 3600:
-                    await asyncio.to_thread(prune_receipts, CORTEX_HOME)
+                    backup = await asyncio.to_thread(create, CORTEX_HOME, reason='scheduled')
+                    await asyncio.to_thread(test_restore, CORTEX_HOME, backup['id'])
+                if cleanup_due:
+                    if time.time() - current.get('last_retention_at', 0) >= 86400:
+                        from cortex_claude.learning.retention import maintain
+                        counts = await asyncio.to_thread(maintain, CORTEX_HOME)
+                        await asyncio.to_thread(state, CORTEX_HOME, last_retention_at=time.time(), retention_counts=counts)
                     from cortex_claude.updates import refresh
                     self._spawn(asyncio.to_thread(refresh, CORTEX_HOME))
                     last_cleanup = time.time()
@@ -558,7 +573,7 @@ class CortexDaemon:
                     pass
                 print(f'[cortex] recovery: {type(error).__name__}', file=sys.stderr)
             try:
-                await asyncio.wait_for(self._stopping.wait(), timeout=2)
+                await asyncio.wait_for(self._stopping.wait(), timeout=delay)
             except asyncio.TimeoutError:
                 pass
 

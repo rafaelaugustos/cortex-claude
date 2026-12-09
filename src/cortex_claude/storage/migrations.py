@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import sqlite3
 
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -127,6 +127,8 @@ def initialize_schema(conn: sqlite3.Connection, embedding_dim: int = 384) -> Non
             _migrate_to_v8(conn)
         if current < 9:
             _migrate_to_v9(conn)
+        if current < 10:
+            _migrate_to_v10(conn)
         return
 
     conn.executescript(SCHEMA_SQL)
@@ -139,6 +141,7 @@ def initialize_schema(conn: sqlite3.Connection, embedding_dim: int = 384) -> Non
     conn.execute("INSERT INTO schema_version (version) VALUES (8)")
     conn.commit()
     _migrate_to_v9(conn)
+    _migrate_to_v10(conn)
 
 
 def _migrate_to_v2(conn: sqlite3.Connection) -> None:
@@ -315,3 +318,29 @@ def _migrate_to_v9(conn: sqlite3.Connection) -> None:
     except Exception:
         conn.rollback()
         raise
+
+
+def _migrate_to_v10(conn: sqlite3.Connection) -> None:
+    """Index substring queries without copying the facts' text into another table."""
+    with conn:
+        conn.execute('BEGIN IMMEDIATE')
+        if conn.execute('SELECT version FROM schema_version').fetchone()[0] >= 10:
+            return
+        conn.execute('CREATE INDEX IF NOT EXISTS facts_identity ON facts(scope,lower(subject),lower(relation),lower(object))')
+        conn.execute('CREATE TABLE IF NOT EXISTS archive_retention(memory_id TEXT PRIMARY KEY REFERENCES memories(id) ON DELETE CASCADE, dormant_at REAL, pinned INTEGER NOT NULL DEFAULT 0)')
+        try:
+            conn.execute("""CREATE VIRTUAL TABLE IF NOT EXISTS facts_fts USING fts5(subject,object,
+                            content='facts',content_rowid='rowid',tokenize='trigram',detail=none)""")
+        except sqlite3.OperationalError as error:
+            if 'no such tokenizer' not in str(error).lower():
+                raise
+        else:
+            conn.execute("""CREATE TRIGGER IF NOT EXISTS facts_fts_insert AFTER INSERT ON facts BEGIN
+                INSERT INTO facts_fts(rowid,subject,object) VALUES(new.rowid,new.subject,new.object); END""")
+            conn.execute("""CREATE TRIGGER IF NOT EXISTS facts_fts_delete AFTER DELETE ON facts BEGIN
+                INSERT INTO facts_fts(facts_fts,rowid,subject,object) VALUES('delete',old.rowid,old.subject,old.object); END""")
+            conn.execute("""CREATE TRIGGER IF NOT EXISTS facts_fts_update AFTER UPDATE OF subject,object ON facts BEGIN
+                INSERT INTO facts_fts(facts_fts,rowid,subject,object) VALUES('delete',old.rowid,old.subject,old.object);
+                INSERT INTO facts_fts(rowid,subject,object) VALUES(new.rowid,new.subject,new.object); END""")
+            conn.execute("INSERT INTO facts_fts(facts_fts) VALUES('rebuild')")
+        conn.execute('UPDATE schema_version SET version=10')
