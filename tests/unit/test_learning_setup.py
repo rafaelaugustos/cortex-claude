@@ -83,9 +83,17 @@ def test_full_hook_install_preserves_user_configuration(tmp_path, monkeypatch):
     }}))
     paths["CLAUDE_CONFIG"].write_text(json.dumps({"mcpServers": {"other": {"command": "other"}, "cortex": {"env": {"EXISTING_OPTION": "keep"}}}}))
     paths["CLAUDE_MD"].write_text("# My instructions\nKeep this text.\n")
-    setup.run_setup(hooks_only=True)
+    from cortex_claude.__main__ import main
+    monkeypatch.setattr(sys, 'argv', ['cortex-claude', 'setup', '--hooks-only', '--update-notices'])
+    main()
+    notices = paths['CORTEX_HOME'] / 'update-notices.json'
+    assert json.loads(notices.read_text())['enabled'] is True
     once = paths["CLAUDE_SETTINGS"].read_text()
     setup.run_setup(hooks_only=True)
+    assert json.loads(notices.read_text())['enabled'] is True
+    monkeypatch.setattr(sys, 'argv', ['cortex-claude', 'setup', '--hooks-only', '--no-update-notices'])
+    main()
+    assert json.loads(notices.read_text())['enabled'] is False
     assert paths["CLAUDE_SETTINGS"].read_text() == once
     settings = json.loads(once)
     assert settings["theme"] == "dark"

@@ -18,6 +18,8 @@ def main(args: list[str]) -> None:
     commands.add_parser('install-services')
     client = commands.add_parser('install-codex')
     client.add_argument('--directory', type=Path, default=Path.home() / '.codex')
+    client.add_argument('--update-notices', action=argparse.BooleanOptionalAction, default=None,
+                        help='check PyPI daily and show new releases at session start')
     verify = commands.add_parser('verify')
     verify.add_argument('backup_id')
     restore_parser = commands.add_parser('restore')
@@ -52,8 +54,13 @@ def main(args: list[str]) -> None:
             from cortex_claude.reliability.services import install
             result = install(home)
         else:
+            import sys
             from cortex_claude.reliability.clients import install_codex
+            from cortex_claude.updates import configure
             result = install_codex(home, options.directory)
+            choice = configure(home, options.update_notices, interactive=sys.stdin.isatty() and sys.stdout.isatty())
+            if choice is not None:
+                result['update_notices'] = choice
         print(json.dumps(result, ensure_ascii=False, indent=2))
         if options.action == 'self-test' and result['status'] != 'passed':
             raise SystemExit(1)

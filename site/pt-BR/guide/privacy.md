@@ -7,7 +7,7 @@ description: O Cortex é local primeiro. SQLite, embeddings e NLP locais, tags p
 
 O Cortex roda na sua máquina. Memórias, fatos, embeddings e o grafo de código ficam em SQLite, em `~/.cortex-claude`. Os embeddings e a extração de fatos rodam localmente. Não tem conta, serviço nem telemetria.
 
-A rede é usada para baixar os modelos de embedding e do spaCy no setup, e mais nada, a não ser que você ligue a extração com ajuda do Claude.
+O setup baixa os modelos de embedding e do spaCy. A extração com ajuda do Claude e os avisos de atualização são recursos opcionais que usam a rede. Se você ativar os avisos, o Cortex consulta a lista pública de versões no PyPI no máximo uma vez por dia. A requisição identifica o pacote e o verificador. A comparação da versão instalada é local, e seus projetos, prompts e memórias ficam na sua máquina durante a consulta.
 
 ## Tags private
 

@@ -274,7 +274,7 @@ def update_memory_instructions(existing: str) -> str:
     return existing.rstrip() + ("\n\n" if existing.strip() else "") + CLAUDE_MD_CONTENT
 
 
-def run_setup(hooks_only: bool = False) -> None:
+def run_setup(hooks_only: bool = False, update_notices: bool | None = None) -> None:
     print()
     print("  Cortex Claude Setup")
     print("  ====================")
@@ -295,6 +295,16 @@ def run_setup(hooks_only: bool = False) -> None:
     except Exception as e:
         _fail(f"Data directory: {e}")
         results.append(("Data directory", False, str(e)))
+
+    from cortex_claude.updates import configure
+    try:
+        preference = configure(CORTEX_HOME, update_notices,
+                               interactive=not hooks_only and sys.stdin.isatty() and sys.stdout.isatty())
+        if preference is not None:
+            _ok("Update notices enabled" if preference else "Update notices disabled")
+    except OSError as error:
+        _fail(f"Update notice preference: {error}")
+        results.append(("Update notice preference", False, str(error)))
 
     # 2. Install hooks
     try:

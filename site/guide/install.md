@@ -48,6 +48,10 @@ uv tool upgrade cortex-claude
 cortex-claude setup
 ```
 
+Interactive setup offers update notices. If enabled, Cortex checks PyPI in the background at most once a day. After it finds a newer stable release, the next Claude Code or Codex session shows the upgrade command for your installation. Each release is announced once. Run the command when you want to upgrade. Older installations need the manual upgrade above once to get this feature.
+
+To enable notices later, run `cortex-claude setup --hooks-only --update-notices`. To disable them, run `cortex-claude setup --hooks-only --no-update-notices`. If you only use Codex, `cortex-claude recovery install-codex` also offers the preference and accepts both notice flags.
+
 ## Codex hook approval
 
 Run `cortex-claude recovery install-codex`, restart Codex, and review the Cortex entries in `/hooks`. Setup writes `~/.codex/hooks.json`; it does not grant trust.

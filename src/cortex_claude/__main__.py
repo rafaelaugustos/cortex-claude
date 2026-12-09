@@ -14,8 +14,14 @@ def main() -> None:
         from cortex_claude.hooks import learning_cli
         learning_cli(sys.argv[2:])
     elif cmd == "setup":
+        import argparse
         from cortex_claude.setup import run_setup
-        run_setup(hooks_only="--hooks-only" in sys.argv)
+        parser = argparse.ArgumentParser(prog="cortex-claude setup")
+        parser.add_argument("--hooks-only", action="store_true", help="configure integration without downloading models")
+        parser.add_argument("--update-notices", action=argparse.BooleanOptionalAction, default=None,
+                            help="check PyPI daily and show new releases at session start")
+        options = parser.parse_args(sys.argv[2:])
+        run_setup(hooks_only=options.hooks_only, update_notices=options.update_notices)
     elif cmd == "daemon":
         _run_daemon()
     elif cmd == "web":

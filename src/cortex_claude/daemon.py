@@ -543,6 +543,8 @@ class CortexDaemon:
                     await asyncio.to_thread(test_restore, CORTEX_HOME, result['id'])
                 if time.time() - last_cleanup > 3600:
                     await asyncio.to_thread(prune_receipts, CORTEX_HOME)
+                    from cortex_claude.updates import refresh
+                    self._spawn(asyncio.to_thread(refresh, CORTEX_HOME))
                     last_cleanup = time.time()
                 await asyncio.to_thread(state, CORTEX_HOME, service_error=None, heartbeat_at=time.time())
                 if time.time() - last_diagnostic > 60:

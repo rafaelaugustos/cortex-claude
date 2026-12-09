@@ -192,6 +192,11 @@ def handle_hook(home: Path, event: str, payload: dict, client: str, input_bytes:
         if event == 'SessionStart':
             stage = 'start_daemon'
             _start_daemon(home, data['cwd'])
+            if not payload.get('agent_id') and (payload.get('source') or 'startup') in ('startup', 'resume'):
+                from cortex_claude.updates import session_notice
+                notice = session_notice(home)
+                if notice:
+                    result['systemMessage'] = '\n'.join(filter(None, (result.get('systemMessage'), notice)))
         return result, None
     except Exception as error:
         return _hook_error(home, event, client, stage, input_bytes, error)
