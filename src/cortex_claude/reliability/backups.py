@@ -37,7 +37,7 @@ def check_database(path: Path) -> dict:
         if check != [('ok',)] or conn.execute('PRAGMA foreign_key_check').fetchone():
             raise ValueError(f'Database integrity failure: {path.name}')
         names = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        tables = {'lessons', 'project_profiles', 'project_notes', 'work_items', 'memories', 'execution_history'} & names
+        tables = {'lessons', 'project_profiles', 'project_notes', 'work_items', 'memories', 'execution_history', 'jobs', 'receipts', 'invalid_files'} & names
         return {table: conn.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0] for table in sorted(tables)}
 
 
@@ -94,7 +94,7 @@ def create(home: Path, *, reason: str = 'manual') -> dict:
         try:
             files = {}
             with lock(home / 'recovery' / 'worker.lock'):
-                paths = [home / 'learning.db', home / 'global.db', *sorted((home / 'scopes').glob('*.db'))]
+                paths = [home / 'learning.db', home / 'global.db', home / 'recovery' / 'queue.db', *sorted((home / 'scopes').glob('*.db'))]
                 for source in paths:
                     if not source.is_file():
                         continue
@@ -106,7 +106,8 @@ def create(home: Path, *, reason: str = 'manual') -> dict:
                     tables = _copy_database(source, target)
                     files[relative] = {'size': target.stat().st_size, 'sha256': digest(target), 'tables': tables}
                 # Pending operations are part of recovery, not searchable memory.
-                for source in [home / 'config.json', *(home / 'recovery' / 'pending').glob('*.json')]:
+                for source in [home / 'config.json', *(home / 'recovery' / 'pending').glob('*.json'),
+                               *(home / 'recovery' / 'receipts').glob('*.json')]:
                     if not source.is_file() or source.is_symlink():
                         continue
                     relative = str(source.relative_to(home))

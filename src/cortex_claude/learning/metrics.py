@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 import math
+import os
+import re
 import sqlite3
 import time
 from pathlib import Path
@@ -21,9 +23,18 @@ def ingest_transcript(conn: sqlite3.Connection, session_id: str, path: Path) -> 
     file_id = f"{info.st_dev}:{info.st_ino}"
     previous = conn.execute("SELECT * FROM transcript_offsets WHERE session_id=? AND path=?", (session_id, str(path))).fetchone()
     start = previous["offset"] if previous and previous["file_id"] == file_id and previous["offset"] <= info.st_size else 0
+    codex = session_id.startswith("codex:")
     skipping = bool(previous and start and previous["skipping"])
     processed, consumed = 0, 0
     with path.open("rb") as stream, conn:
+        if codex:
+            # Metadata, rather than the filename, establishes ownership of these counters.
+            try:
+                meta = json.loads(stream.readline(2_000_001))
+            except (ValueError, UnicodeError):
+                return {"status": "unavailable"}
+            if not isinstance(meta, dict) or meta.get("type") != "session_meta" or not isinstance(meta.get("payload"), dict) or meta["payload"].get("id") != session_id.removeprefix("codex:"):
+                return {"status": "session-mismatch"}
         stream.seek(start)
         while consumed < 8_000_000:
             position = stream.tell()
@@ -43,6 +54,9 @@ def ingest_transcript(conn: sqlite3.Connection, session_id: str, path: Path) -> 
             try:
                 data = json.loads(line)
             except (ValueError, UnicodeDecodeError):
+                continue
+            if codex:
+                processed += _codex_usage(conn, session_id, data)
                 continue
             if not isinstance(data, dict) or data.get("type") != "assistant":
                 continue
@@ -69,10 +83,73 @@ def ingest_transcript(conn: sqlite3.Connection, session_id: str, path: Path) -> 
     return {"status": "complete" if offset >= info.st_size and not skipping else "partial", "messages_seen": processed, "offset": offset}
 
 
+def _codex_usage(conn, session_id: str, event) -> int:
+    if not isinstance(event, dict) or event.get("type") != "event_msg":
+        return 0
+    payload = event.get("payload")
+    if not isinstance(payload, dict) or payload.get("type") != "token_count" or not isinstance(payload.get("info"), dict):
+        return 0
+    usage = payload["info"].get("total_token_usage")
+    if not isinstance(usage, dict) or any(type(usage.get(k)) is not int or usage[k] < 0 for k in ("input_tokens", "output_tokens")):
+        return 0
+    inputs, outputs = usage["input_tokens"], usage["output_tokens"]
+    cached, written = _count(usage.get("cached_input_tokens")), _count(usage.get("cache_write_input_tokens"))
+    if cached + written > inputs:
+        return 0
+    # Codex reports cumulative counters per thread. Cached input and reasoning
+    # output are already included in the provider's input and output respectively.
+    conn.execute("""INSERT INTO usage_messages VALUES (?,'codex:total','session',?,?,?,?)
+        ON CONFLICT(session_id,message_id) DO UPDATE SET input_tokens=excluded.input_tokens,
+        output_tokens=excluded.output_tokens,cache_read_tokens=excluded.cache_read_tokens,
+        cache_creation_tokens=excluded.cache_creation_tokens WHERE
+        excluded.input_tokens+excluded.cache_read_tokens+excluded.cache_creation_tokens >=
+        usage_messages.input_tokens+usage_messages.cache_read_tokens+usage_messages.cache_creation_tokens
+        AND excluded.output_tokens>=usage_messages.output_tokens""",
+        (session_id, inputs-cached-written, outputs, cached, written))
+    return 1
+
+
+_CODEX_ID = re.compile(r"^[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}$")
+
+
+def codex_rollouts() -> Path:
+    return Path(os.environ.get("CODEX_HOME", "~/.codex")).expanduser() / "sessions"
+
+
+def codex_transcript(session_id: str) -> Path | None:
+    ident = session_id.removeprefix("codex:")
+    if not _CODEX_ID.fullmatch(ident):
+        return None
+    return next(codex_rollouts().glob(f"*/*/*/rollout-*-{ident}.jsonl"), None)
+
+
+def import_codex(conn) -> dict:
+    # Only backfill threads already observed by the local Cortex hooks.
+    known = {r[0][6:] for r in conn.execute("SELECT id FROM sessions WHERE id LIKE 'codex:%'")}
+    sessions = records = 0
+    for path in codex_rollouts().glob("*/*/*/rollout-*.jsonl"):
+        ident = path.stem[-36:]
+        if ident not in known or not _CODEX_ID.fullmatch(ident):
+            continue
+        previous = -1
+        while True:
+            result = ingest_transcript(conn, "codex:"+ident, path)
+            records += result.get("messages_seen", 0)
+            if result.get("status") != "partial" or result["offset"] <= previous:
+                break
+            previous = result["offset"]
+        sessions += result["status"] in ("partial", "complete")
+    return {"sessions": sessions, "counter_events_seen": records}
+
+
 def usage_summary(conn: sqlite3.Connection) -> dict:
-    row = conn.execute("SELECT COUNT(DISTINCT session_id) AS sessions,COUNT(*) AS messages," +
-                       ",".join(f"COALESCE(SUM({key}),0) AS {key}" for key in COUNTERS) + " FROM usage_messages").fetchone()
-    return {**dict(row), "source": "provider usage in main-session transcripts", "billing": "not estimated"}
+    sums = ",".join(f"COALESCE(SUM({key}),0) AS {key}" for key in COUNTERS)
+    counts = "COUNT(DISTINCT session_id) AS sessions,COUNT(*) AS messages," + sums
+    row = conn.execute("SELECT " + counts + " FROM usage_messages").fetchone()
+    breakdown = conn.execute("SELECT CASE WHEN session_id LIKE 'codex:%' THEN 'codex' ELSE 'claude' END AS client,"
+                             + counts + " FROM usage_messages GROUP BY client")
+    return {**dict(row), "by_client": {r["client"]: dict(r) for r in breakdown},
+            "source": "provider usage in main-session transcripts", "billing": "not estimated"}
 
 
 def record_run(conn: sqlite3.Connection, value: dict) -> dict:

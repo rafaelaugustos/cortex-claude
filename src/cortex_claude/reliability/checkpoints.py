@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import time
 from pathlib import Path
 
 from cortex_claude.embeddings.tokenizer import count_tokens
@@ -106,7 +107,7 @@ def _capture(store: LearningStore, event: str, payload: dict, event_id: str, at:
 def startup_context(store: LearningStore, cwd: str, sid: str) -> dict:
     """Only a small pointer to the most recent open task; no transcript replay."""
     from cortex_claude.learning.tasks import list_tasks
-    items = [item for item in list_tasks(store, cwd) if item['state'] == 'open']
+    items = [item for item in list_tasks(store, cwd) if item['state'] == 'open' and not item.get('dormant') and item['expires_at'] >= time.time()]
     if not items:
         return {}
     latest = items[0]

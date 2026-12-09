@@ -35,3 +35,23 @@ finally:
 '''
     result = subprocess.run([sys.executable, '-c', script, str(tmp_path / 'memory')], capture_output=True, text=True, timeout=40)
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_many_scopes_fit_daemon_descriptor_limit_and_preserve_live_cursors(tmp_path):
+    script = """
+import resource,sys
+from pathlib import Path
+from cortex_claude.storage.database import StorageManager
+resource.setrlimit(resource.RLIMIT_NOFILE,(48,resource.getrlimit(resource.RLIMIT_NOFILE)[1]))
+manager=StorageManager(Path(sys.argv[1]))
+held=manager.get_database('project:held')
+cursor=manager.get_database('project:cursor').execute('SELECT 1 UNION ALL SELECT 2')
+for i in range(100):
+    manager.get_database('project:'+str(i))
+assert cursor.fetchall()[1][0] == 2
+assert manager.get_database('project:held') is held
+assert held.execute('SELECT 42').fetchone()[0] == 42
+manager.close_all()
+"""
+    result = subprocess.run([sys.executable, '-c', script, str(tmp_path)],capture_output=True,text=True,timeout=30)
+    assert result.returncode == 0, result.stderr

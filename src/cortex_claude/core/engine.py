@@ -47,6 +47,8 @@ class CortexEngine:
         self._embeddings = EmbeddingEngine(model_name=self._config.embedding_model)
         self._storage = StorageManager(self._base_path, embedding_dim=self._embeddings.dim)
         self._scope_manager = ScopeManager(self._base_path)
+        from cortex_claude.learning.retention import RetentionPolicy
+        self._retention = RetentionPolicy.load(self._base_path)
         self._memory_repo = MemoryRepository()
         self._fact_repo = FactRepository()
         self._cluster_repo = ClusterRepository()
@@ -98,9 +100,13 @@ class CortexEngine:
         # memory actually saved. Every repo call below passes commit=False;
         # we commit once at the end (or roll back on any exception).
         try:
+            existing_memory = None
+            pinned = False
             if dup_candidate:
                 existing_memory = self._memory_repo.get(conn, dup_candidate[0])
                 if existing_memory:
+                    protection = conn.execute("SELECT pinned FROM archive_retention WHERE memory_id=?", (existing_memory.id,)).fetchone()
+                    pinned = bool(protection and protection[0])
                     merged = f"{existing_memory.content}\n\n{content}"
                     self._fact_repo.delete_by_memory(conn, existing_memory.id, commit=False)
                     self._memory_repo.delete(conn, existing_memory.id, commit=False)
@@ -117,7 +123,11 @@ class CortexEngine:
                 scope=write_scope,
             )
 
+            if existing_memory:
+                memory.access_count = existing_memory.access_count
             self._memory_repo.save(conn, memory, embedding, commit=False)
+            if pinned:
+                conn.execute("INSERT INTO archive_retention(memory_id,pinned) VALUES (?,1)", (memory.id,))
 
             facts = extract_facts(
                 content,
@@ -167,6 +177,7 @@ class CortexEngine:
             cluster_id = self._memory_repo.get_cluster_id(conn, memory_id)
             conn.execute("UPDATE memories SET content=?, summary=?, updated_at=?, cluster_id=NULL WHERE id=?",
                          (content, summary, int(time.time() * 1000), memory_id))
+            conn.execute("UPDATE archive_retention SET dormant_at=NULL WHERE memory_id=?", (memory_id,))
             if tags is not None:
                 conn.execute("UPDATE memories SET tags=? WHERE id=?", (json.dumps(tags), memory_id))
             conn.execute("DELETE FROM memory_vectors WHERE id=?", (memory_id,))
@@ -196,9 +207,16 @@ class CortexEngine:
         budget = TokenBudget(max_tokens=max_tokens)
         items: list[RecallItem] = []
 
+        hide_dormant = set()
+        if depth == "auto" and self._retention.enabled:
+            for name in scopes:
+                conn = self._storage.get_database(name)
+                if conn.execute("SELECT 1 FROM archive_retention WHERE dormant_at IS NOT NULL LIMIT 1").fetchone():
+                    hide_dormant.add(name)
+
         # Layer 1: Facts
         if depth in ("auto", "facts"):
-            fact_items = self._recall_facts(scopes, query, budget)
+            fact_items = self._recall_facts(scopes, query, budget, hide_dormant)
             items.extend(fact_items)
 
             if depth == "facts" or (depth == "auto" and self._is_sufficient(items, budget)):
@@ -206,14 +224,14 @@ class CortexEngine:
 
         # Layer 2: Summaries
         if depth in ("auto", "summaries"):
-            summary_items = self._recall_summaries(scopes, query, budget)
+            summary_items = self._recall_summaries(scopes, query, budget, hide_dormant)
             items.extend(summary_items)
 
             if depth == "summaries" or (depth == "auto" and self._is_sufficient(items, budget)):
                 return self._build_result(items, budget, query)
 
         # Layer 3: Full chunks
-        full_items = self._recall_chunks(scopes, query, budget)
+        full_items = self._recall_chunks(scopes, query, budget, hide_dormant)
         items.extend(full_items)
 
         return self._build_result(items, budget, query)
@@ -233,11 +251,14 @@ class CortexEngine:
             conn = self._storage.get_database(s)
             facts = self._fact_repo.search(conn, topic, relation, limit, scope=s)
             all_facts.extend(facts)
-            if facts:
-                self._fact_repo.boost_accessed(conn, [f.id for f in facts])
-
         all_facts.sort(key=lambda f: f.confidence, reverse=True)
-        return all_facts[:limit]
+        delivered = all_facts[:limit]
+        for name in {fact.scope for fact in delivered}:
+            conn = self._storage.get_database(name)
+            matches = [fact for fact in delivered if fact.scope == name]
+            self._fact_repo.boost_accessed(conn, [fact.id for fact in matches])
+            self._memory_repo.touch_delivered(conn, [fact.source_memory_id for fact in matches])
+        return delivered
 
     async def traverse_graph(
         self,
@@ -355,6 +376,7 @@ class CortexEngine:
         scopes: list[str],
         query: str,
         budget: TokenBudget,
+        hide_dormant: set[str] | None = None,
     ) -> list[RecallItem]:
         items: list[RecallItem] = []
         query_embedding = self._embeddings.embed(query)
@@ -362,9 +384,10 @@ class CortexEngine:
 
         for s in scopes:
             conn = self._storage.get_database(s)
+            active_only = bool(hide_dormant and s in hide_dormant)
 
             # Vector search → find relevant memories → get their facts
-            vector_results = self._memory_repo.search_by_vector(conn, query_embedding, limit=5)
+            vector_results = self._memory_repo.search_by_vector(conn, query_embedding, limit=5, active_only=active_only)
             for memory_id, vec_score in vector_results:
                 memory = self._memory_repo.get(conn, memory_id)
                 decay = memory.decay_score if memory else 1.0
@@ -389,7 +412,7 @@ class CortexEngine:
                     ))
 
             # FTS keyword search → find additional facts
-            fts_ids = self._memory_repo.search_fts(conn, query, limit=5)
+            fts_ids = self._memory_repo.search_fts(conn, query, limit=5, active_only=active_only)
             for memory_id in fts_ids:
                 memory = self._memory_repo.get(conn, memory_id)
                 decay = memory.decay_score if memory else 1.0
@@ -413,15 +436,12 @@ class CortexEngine:
                         created_at=fact.created_at,
                     ))
 
-            # Keyword search on fact table directly. This is a fallback: it's
-            # an unindexed LIKE '%word%' scan (see note in _recall_facts
-            # docstring below), so only run it when vector + FTS found
-            # nothing — in most queries they already cover recall.
+            # Indexed substring fallback when source-memory searches have no active hit.
             if not vector_results and not fts_ids:
                 for word in query.lower().split():
                     if len(word) < 3:
                         continue
-                    keyword_facts = self._fact_repo.search(conn, word, limit=5, scope=s)
+                    keyword_facts = self._fact_repo.search(conn, word, limit=5, scope=s, active_only=active_only)
                     for fact in keyword_facts:
                         fact_key = f"{fact.subject}|{fact.relation}|{fact.object}"
                         if fact_key in seen_facts:
@@ -447,6 +467,7 @@ class CortexEngine:
         scopes: list[str],
         query: str,
         budget: TokenBudget,
+        hide_dormant: set[str] | None = None,
     ) -> list[RecallItem]:
         items: list[RecallItem] = []
         query_embedding = self._embeddings.embed(query)
@@ -454,11 +475,12 @@ class CortexEngine:
         seen_ids: set[str] = set()
         for s in scopes:
             conn = self._storage.get_database(s)
+            active_only = bool(hide_dormant and s in hide_dormant)
 
-            candidates = self._memory_repo.search_by_vector(conn, query_embedding, limit=10)
+            candidates = self._memory_repo.search_by_vector(conn, query_embedding, limit=10, active_only=active_only)
 
             # Merge with FTS results
-            fts_ids = self._memory_repo.search_fts(conn, query, limit=5)
+            fts_ids = self._memory_repo.search_fts(conn, query, limit=5, active_only=active_only)
             fts_set = set(fts_ids)
             for fts_id in fts_ids:
                 if not any(fts_id == c[0] for c in candidates):
@@ -481,7 +503,6 @@ class CortexEngine:
                 if not budget.consume(tokens):
                     return items
 
-                self._memory_repo.update_accessed(conn, memory_id)
                 items.append(RecallItem(
                     memory_id=memory.id,
                     content=memory.summary,
@@ -498,6 +519,7 @@ class CortexEngine:
         scopes: list[str],
         query: str,
         budget: TokenBudget,
+        hide_dormant: set[str] | None = None,
     ) -> list[RecallItem]:
         items: list[RecallItem] = []
         query_embedding = self._embeddings.embed(query)
@@ -505,11 +527,12 @@ class CortexEngine:
         seen_ids: set[str] = set()
         for s in scopes:
             conn = self._storage.get_database(s)
+            active_only = bool(hide_dormant and s in hide_dormant)
 
-            candidates = self._memory_repo.search_by_vector(conn, query_embedding, limit=10)
+            candidates = self._memory_repo.search_by_vector(conn, query_embedding, limit=10, active_only=active_only)
 
             # Merge with FTS results
-            fts_ids = self._memory_repo.search_fts(conn, query, limit=5)
+            fts_ids = self._memory_repo.search_fts(conn, query, limit=5, active_only=active_only)
             fts_set = set(fts_ids)
             for fts_id in fts_ids:
                 if not any(fts_id == c[0] for c in candidates):
@@ -532,7 +555,6 @@ class CortexEngine:
                 if not budget.consume(tokens):
                     return items
 
-                self._memory_repo.update_accessed(conn, memory_id)
                 items.append(RecallItem(
                     memory_id=memory.id,
                     content=memory.content,
@@ -569,6 +591,9 @@ class CortexEngine:
 
         unique = sorted(seen.values(), key=lambda x: x.score, reverse=True)
         self._enrich_with_clusters(unique)
+        for name in {item.scope for item in unique}:
+            self._memory_repo.touch_delivered(self._storage.get_database(name),
+                                              [item.memory_id for item in unique if item.scope == name])
         return RecallResult(
             memories=unique,
             total_tokens=budget.used_tokens,

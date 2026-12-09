@@ -84,6 +84,13 @@ def process_event(event: str, payload: dict, home: Path, *, retrieve: bool = Tru
         tool = payload.get("tool_name", "")
         if "cortex" in tool.lower():
             return {}
+        if config.measure_usage and sid and event == "PostToolUse" and tool in {"Read","Bash","exec_command","functions.exec_command"}:
+            event_id = payload.get("tool_use_id") or payload.get("_event_id")
+            if event_id:
+                with LearningStore(home, config) as store, store.conn:
+                    store.session(sid, cwd)
+                    store.conn.execute("INSERT OR IGNORE INTO tool_coverage VALUES (?,?,?)",
+                                       (sid, event_id, "native_read" if tool == "Read" else "shell"))
         if config.enabled and tool == "Bash":
             from cortex_claude.learning.experiences import record_verification
             with LearningStore(home, config) as store:
@@ -103,7 +110,6 @@ def process_event(event: str, payload: dict, home: Path, *, retrieve: bool = Tru
                 send_work({'action': 'index_code', 'path': path, 'cwd': cwd})
             if payload.get('changed_files'):
                 send_work({'action': 'refresh_project', 'cwd': cwd})
-            send_work({'action': 'refresh_project', 'cwd': cwd})
         if config.capture_tools and tool not in {"Bash", "Read", "Edit", "Write", "apply_patch", "Grep", "Glob", "ToolSearch", "TaskCreate", "TaskUpdate", "TaskList", "StructuredOutput"}:
             # Redact the entire payload before *any* clipping. Otherwise a
             # truncated closing tag turns a private span into public text.
@@ -115,11 +121,16 @@ def process_event(event: str, payload: dict, home: Path, *, retrieve: bool = Tru
                            "tags": ["auto-capture", tool.lower()], "cwd": cwd})
         return {}
     if event == "Stop" and config.measure_usage and sid:
-        from cortex_claude.learning.metrics import ingest_transcript
+        from cortex_claude.learning.metrics import codex_transcript, ingest_transcript
+        if payload.get("client") == "codex":
+            sid = "codex:" + sid.removeprefix("codex:")
         transcript = payload.get("transcript_path")
-        if isinstance(transcript, str) and payload.get('client', 'claude') == 'claude':
+        path = Path(transcript) if isinstance(transcript, str) and transcript else None
+        if payload.get('client') == 'codex' and (not path or not path.is_file()):
+            path = codex_transcript(sid)
+        if path:
             with LearningStore(home, config) as store:
-                ingest_transcript(store.conn, sid, Path(transcript))
+                ingest_transcript(store.conn, sid, path)
         return {}
     return {}
 
@@ -159,7 +170,7 @@ def handle_hook(home: Path, event: str, payload: dict, client: str, input_bytes:
         from cortex_claude.learning.store import LearningStore
         from cortex_claude.learning.semantic import SemanticClient
         from cortex_claude.reliability.events import normalize, apply
-        from cortex_claude.reliability.queue import enqueue, drain
+        from cortex_claude.reliability.queue import acknowledged, enqueue, drain
         from cortex_claude.reliability.checkpoints import startup_context
         data = normalize(event, payload, client)
         ident = request_id
@@ -187,7 +198,7 @@ def handle_hook(home: Path, event: str, payload: dict, client: str, input_bytes:
                         result = {'hookSpecificOutput': {'hookEventName': event, 'additionalContext': context['context']}}
             if result.get('hookSpecificOutput', {}).get('additionalContext'):
                 state(home, **{f'client_{client}_context_at': time.time()})
-            if not (home / 'recovery' / 'receipts' / f'{job_id}.json').exists():
+            if not acknowledged(home, job_id):
                 result['systemMessage'] = 'Cortex: este evento está salvo em disco, mas o processamento da memória está pendente.'
         if event == 'SessionStart':
             stage = 'start_daemon'
@@ -232,7 +243,7 @@ def learning_cli(args: list[str]) -> None:
     from cortex_claude.learning.semantic import SemanticClient, SemanticService
     from cortex_claude.learning.store import LearningStore
     parser = argparse.ArgumentParser(description="Inspect and test Cortex's shared learning memory")
-    parser.add_argument("action", choices=["status", "list", "context", "forget", "read", "prepare", "record-run"])
+    parser.add_argument("action", choices=["status", "list", "context", "forget", "read", "prepare", "record-run", "import-codex"])
     parser.add_argument("value", nargs="?", default="")
     parser.add_argument("--cwd", default=os.getcwd())
     options = parser.parse_args(args)
@@ -251,6 +262,9 @@ def learning_cli(args: list[str]) -> None:
             result["database"] = str(home / "learning.db")
             error_file = home / "hook-error.log"
             result["last_hook_error"] = error_file.read_text() if error_file.exists() else None
+        elif options.action == "import-codex":
+            from cortex_claude.learning.metrics import import_codex
+            result = import_codex(store.conn) if config.measure_usage else {"status": "disabled"}
         elif options.action == "list":
             result = store.list()
         elif options.action == "context":

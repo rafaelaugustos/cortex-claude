@@ -55,6 +55,8 @@ def save_task(store: LearningStore, cwd: str, sid: str | None, *, title: str,
         store.conn.execute("INSERT OR REPLACE INTO work_items VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (task_id, origin, title, summary, json.dumps(decisions), json.dumps(pending), next_step,
              json.dumps(dependency_snapshot), revision, "open", sid or "manual", now, now + 14 * 86400))
+        from cortex_claude.learning.retention import touch
+        touch(store.conn, 'task', task_id, now)
     return {"id": task_id, "revision": revision, "state": "open"}
 
 
@@ -64,6 +66,8 @@ def task_detail(store: LearningStore, task_id: str, cwd: str | None = None) -> d
     if not row or (cwd is not None and row["origin"] != context_origin(cwd)):
         return None
     result = dict(row)
+    usage = store.conn.execute("SELECT dormant_at FROM memory_use WHERE kind='task' AND id=?", (task_id,)).fetchone()
+    result["dormant"] = bool(store.retention.enabled and usage and usage[0] is not None)
     for key in ("decisions", "pending", "dependencies"):
         result[key] = json.loads(result[key])
     result["needs_review"] = bool(row["expires_at"] < time.time() or changed(row["origin"], result["dependencies"]))
@@ -103,7 +107,7 @@ def update_state(store: LearningStore, task_id: str, state: str, expected_revisi
 def resume_candidate(store: LearningStore, query: str, cwd: str, sid: str | None) -> dict | None:
     if not re.search(r"\b(?:retom\w*|continu\w*|resume|pick up|where we left|onde paramos)\b", normalize(query)):
         return None
-    items = [item for item in list_tasks(store, cwd) if item["state"] == "open" and not item["needs_review"]]
+    items = [item for item in list_tasks(store, cwd) if item["state"] == "open" and not item["dormant"] and not item["needs_review"]]
     if not items:
         return None
     if len(items) > 1:
@@ -129,7 +133,12 @@ def handle_task(store: LearningStore, cwd: str, action: str, task_id: str | None
         return save_task(store, cwd, session_id, task_id=task_id, expected_revision=expected_revision, **fields)
     if action == "resume":
         item = task_detail(store, task_id or "", cwd)
-        return item or {"status": "not-found"}
+        if not item:
+            return {"status": "not-found"}
+        from cortex_claude.learning.retention import touch
+        with store.conn:
+            touch(store.conn, 'task', item["id"])
+        return {**item, 'dormant': False}
     if action in {"complete", "forget"}:
         return update_state(store, task_id or "", action, expected_revision or 0, cwd)
     raise ValueError("Unknown task action")

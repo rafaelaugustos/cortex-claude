@@ -126,3 +126,22 @@ class TestDeleteBySourceFile:
         assert repo.count(db) == 1
         remaining = repo.search(db, "other", scope="global")
         assert len(remaining) == 1
+
+
+def test_trigram_index_matches_scans_and_tracks_mutation(db, repo):
+    rows = [('a','alpha_http','references','lemon'),('b','beta','references','Alpha Group'),('c','π','uses','résumé')]
+    db.executemany("INSERT INTO facts(id,subject,relation,object,scope,created_at) VALUES (?,?,?,?,'global',1)", rows)
+    db.execute("UPDATE schema_version SET version=9")
+    db.commit()
+    M.initialize_schema(db)
+    assert db.execute("SELECT 1 FROM sqlite_master WHERE name='facts_fts'").fetchone()
+    def check():
+        for topic in ('alpha', 'PHa', '_ht', 'a%p', 'a', 'umé', 'π', 'xxxx'):
+            pattern = '%'+topic.lower()+'%'
+            expected = [r[0] for r in db.execute("""SELECT id FROM facts NOT INDEXED WHERE
+                (lower(subject) LIKE ? OR lower(object) LIKE ?) AND scope='global' ORDER BY confidence DESC,rowid""",(pattern,pattern))]
+            assert [f.id for f in repo.search(db,topic,scope='global')] == expected
+    check()
+    db.execute("UPDATE facts SET subject='changed' WHERE id='a'")
+    db.execute("DELETE FROM facts WHERE id='b'")
+    check()

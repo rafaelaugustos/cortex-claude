@@ -24,6 +24,11 @@ def acknowledgement(query: str) -> bool:
     return normalize(query) in {"ok", "okay", "sim", "yes", "nao", "no", "obrigado", "obrigada", "valeu", "thanks", "thank you", "pronto", "entendi", "beleza", "bom dia", "oi", "ola", "hi", "hello"}
 
 
+def multifile(query: str) -> bool:
+    paths = re.findall(r"(?i)\b[\w./-]+\.(?:py|[cm]?[jt]sx?|vue|rs|go|swift|java|kt|cpp|c|h|rb|sql|toml|json|ya?ml|md)\b", strip_private(query))
+    return len(set(paths)) >= 2 or bool(re.search(r"\b(?:multi[- ]?file|multiple files|varios arquivos|multiplos arquivos)\b", normalize(query)))
+
+
 def already_supplied(content: str, query: str) -> bool:
     clean = strip_private(query)
     # A question mentioning the same terms is not the answer to itself.
@@ -55,6 +60,9 @@ def feedback(store: LearningStore, lesson_id: str, cwd: str, sid: str | None,
         if not session or session[0] != origin or not delivered:
             raise ValueError("Only give feedback on a lesson delivered in this session/context")
     with store.conn:
+        if assessment == 'useful':
+            from cortex_claude.learning.retention import touch
+            touch(store.conn, 'lesson', lesson_id)
         store.conn.execute("INSERT INTO feedback VALUES (?,?,?,?,?,?,?) ON CONFLICT(lesson_id,session_id) DO UPDATE SET assessment=excluded.assessment,task_terms=excluded.task_terms,source=excluded.source,updated_at=excluded.updated_at",
             (lesson_id, sid, origin, assessment, json.dumps(sorted(task_keys(query))), source, time.time()))
     return {"id": lesson_id, "assessment": assessment, "evidence_unchanged": True}

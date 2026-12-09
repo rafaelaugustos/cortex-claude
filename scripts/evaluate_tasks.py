@@ -89,7 +89,20 @@ def grade(folder: Path) -> subprocess.CompletedProcess:
     return subprocess.run([sys.executable, "-m", "unittest", "-q"], cwd=folder, capture_output=True, text=True, timeout=15)
 
 
-def train(home: Path, root: Path, case: dict) -> None:
+# These regressions are exercised by the independent graders. Both budget arms
+# receive the same history, including the cases that only fit the larger limit.
+BUDGET_REGRESSIONS = {
+    "money-multifile-v1": [
+        "In a cart with three units at 0.105 and two at 1.005, the invoice must total 235 cents. This example distinguishes rounding each unit from rounding the entire cart once.",
+        "The invoice API returns BRL and an integer total_cents even for an empty cart. A two-unit invoice priced at 1.005 per unit returns 202 cents. Preserve the dictionary shape for existing callers.",
+    ],
+    "resume-expiry-v1": [
+        "A mixed expiry batch at second 10 with timestamps 10000 milliseconds, 11 seconds and 9 seconds keeps only the middle record active. Cleanup returns the first and third IDs in source order. Both operations must leave the original records intact.",
+    ],
+}
+
+
+def train(home: Path, root: Path, case: dict, *, budget_experiment: bool = False) -> None:
     for index in range(3):
         folder = root / f"past-{index}"
         write_fixture(folder, case, fixed=True)
@@ -102,6 +115,11 @@ def train(home: Path, root: Path, case: dict) -> None:
         with LearningStore(home) as store:
             result = record_experience(store, Observation(case["lesson"], case["name"], "transferable", case["triggers"]),
                 {"situation": case["prompt"], "cause": case["cause"], "solution": case["solution"]}, str(folder), sid, "latest")
+            if budget_experiment:
+                for number, rule in enumerate(BUDGET_REGRESSIONS.get(case["name"], [])):
+                    record_experience(store, Observation(rule, f"{case['name']}-regression-{number}", "transferable", case["triggers"]),
+                                      {"situation": case["prompt"], "cause": case["cause"], "solution": rule},
+                                      str(folder), sid, "latest")
     assert result["status"] == "active"
 
 
@@ -130,7 +148,7 @@ def provider_result(lines: str) -> tuple[dict, int, int]:
     return final, len(tool_ids), len(failed_ids)
 
 
-def run_live(root: Path, home: Path, case: dict, variant: str, model: str, budget: float, trial: int, artifacts: Path, client: str = 'claude') -> dict:
+def run_live(root: Path, home: Path, case: dict, variant: str, model: str, budget: float, trial: int, artifacts: Path, client: str = 'claude', compare_budgets: tuple[int, int] | None = None) -> dict:
     folder = root / f"{variant}-{trial}"
     write_fixture(folder, case)
     # Each arm receives an independent copy of the same seed evidence.
@@ -139,7 +157,10 @@ def run_live(root: Path, home: Path, case: dict, variant: str, model: str, budge
     home.mkdir(parents=True, exist_ok=True)
     with sqlite3.connect(seeded / "learning.db") as source, sqlite3.connect(home / "learning.db") as destination:
         source.backup(destination)
-    (home / "config.json").write_text(json.dumps({"learning": {"enabled": variant == "memory", "semantic_enabled": False}}))
+    learning = {"enabled": bool(compare_budgets) or variant == "memory", "semantic_enabled": False}
+    if compare_budgets:
+        learning["complex_context_tokens"] = compare_budgets[variant == "memory"]
+    (home / "config.json").write_text(json.dumps({"learning": learning}))
     if case.get("checkpoint"):
         with LearningStore(home) as store:
             save_task(store, str(folder), "past-handoff", **case["checkpoint"])
@@ -181,7 +202,10 @@ def run_live(root: Path, home: Path, case: dict, variant: str, model: str, budge
     revision = hashlib.sha256(("harness-v5:" + client + json.dumps(case, sort_keys=True)).encode()).hexdigest()[:8]
     with LearningStore(home) as store:
         efficiency = {key: store.stats()[key] for key in ("reads", "selection", "injected_tokens")}
-    return {"id": str(uuid.uuid4()), "task": case["name"] + ":" + client + ":" + revision, "variant": variant, 'client': client,
+    task = case["name"] + ":" + client + ":" + revision
+    if compare_budgets:
+        task += f":budgets-{compare_budgets[0]}-{compare_budgets[1]}"
+    return {"id": str(uuid.uuid4()), "task": task, "variant": variant, 'client': client,
         "model": ",".join(actual_models) or model, "quality": int(check.returncode == 0 and execution.returncode == 0 and final.get('subtype') == 'success'), "elapsed_ms": round(elapsed, 2),
         "input_tokens": usage.get("input_tokens", 0), "output_tokens": usage.get("output_tokens", 0),
         "cache_read_tokens": usage.get("cache_read_input_tokens", 0), "cache_creation_tokens": usage.get("cache_creation_input_tokens", 0),
@@ -190,14 +214,14 @@ def run_live(root: Path, home: Path, case: dict, variant: str, model: str, budge
         "grader": check.stderr.strip(), "solution": solution, "efficiency": efficiency}
 
 
-def evaluate(root: Path, live: bool, repeats: int, model: str, budget: float, artifacts: Path, names: list[str] | None = None, client: str = 'claude') -> dict:
+def evaluate(root: Path, live: bool, repeats: int, model: str, budget: float, artifacts: Path, names: list[str] | None = None, client: str = 'claude', compare_budgets: tuple[int, int] | None = None) -> dict:
     checks, runs = [], []
     for case in CASES:
         if names and case["name"] not in names:
             continue
         case_root = root / case["name"]
         home = case_root / "memory"
-        train(home, case_root, case)
+        train(home, case_root, case, budget_experiment=bool(compare_budgets))
         baseline = case_root / "baseline-fixture"
         write_fixture(baseline, case)
         assert grade(baseline).returncode != 0
@@ -206,13 +230,19 @@ def evaluate(root: Path, live: bool, repeats: int, model: str, budget: float, ar
                 save_task(store, str(baseline), "past-handoff", **case["checkpoint"])
             selected = store.context(case["prompt"], str(baseline), delivered=False)
             assert selected["ids"] or selected.get("task_id"), "A seeded solution or handoff should help this fixture"
-        checks.append({"task": case["name"], "bug_detected": True, "past_solution_passed": True, "shared_retrieval_tokens": selected["tokens"]})
+            checks.append({"task": case["name"], "bug_detected": True, "past_solution_passed": True, "shared_retrieval_tokens": selected["tokens"]})
+            if compare_budgets:
+                sizes = {}
+                for budget_limit in compare_budgets:
+                    store.config.complex_context_tokens = budget_limit
+                    sizes[budget_limit] = store.context(case["prompt"], str(baseline), delivered=False)["tokens"]
+                checks[-1]["context_tokens_by_budget"] = sizes
         if live:
             for trial in range(repeats):
                 # Alternate order to reduce systematic cache/order bias.
                 variants = ["baseline", "memory"] if trial % 2 == 0 else ["memory", "baseline"]
                 for variant in variants:
-                    result = run_live(case_root, home, case, variant, model, budget, trial, artifacts, client)
+                    result = run_live(case_root, home, case, variant, model, budget, trial, artifacts, client, compare_budgets)
                     runs.append(result)
                     artifacts.mkdir(parents=True, exist_ok=True)
                     (artifacts / "completed-runs.json").write_text(json.dumps(runs, indent=2))
@@ -221,7 +251,7 @@ def evaluate(root: Path, live: bool, repeats: int, model: str, budget: float, ar
         for run in runs:
             record_run(store.conn, run)
         comparisons = store.stats()["comparisons"]
-    return {'client': client, "checks": checks, "runs": runs, "comparisons": comparisons,
+    return {'client': client, 'context_budgets': compare_budgets, "checks": checks, "runs": runs, "comparisons": comparisons,
         "regression": regression(comparisons),
         "limits": "Synthetic tasks with independent graders; identical source, task prompt and tools within each client pair. Separate seed databases. Codex uses explicit context retrieval with user hooks disabled, not automatic hook activation. Codex cached input is subtracted from input before aggregation. Codex has a 180-second timeout, no USD cap or inferred cost; --budget caps Claude only. Results from different clients are not paired. Small samples do not establish general savings; no personal project data is sent."}
 
@@ -238,6 +268,8 @@ def regression(comparisons: list[dict], max_increase: float = 25) -> dict:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--compare-context-budgets", type=int, nargs=2, metavar=("FIRST", "SECOND"),
+                        help="Enable memory in both arms and compare the complex-task limits")
     parser.add_argument("--live", action="store_true")
     parser.add_argument("--repeats", type=int, default=1)
     parser.add_argument('--client', choices=['claude', 'codex'], default='claude')
@@ -247,13 +279,15 @@ if __name__ == "__main__":
     parser.add_argument("--case", action="append", choices=[case["name"] for case in CASES])
     parser.add_argument("--check-regression", action="store_true", help="Fail if quality drops or mean tokens increase by more than 25%% in any task")
     args = parser.parse_args()
+    if args.compare_context_budgets and not all(1 <= n <= 2000 for n in args.compare_context_budgets):
+        parser.error("Context budgets must be 1–2000")
     if args.client == 'codex' and not args.model:
         parser.error('--model is required for reproducible Codex evaluations')
     args.model = args.model or 'haiku'
     if not 1 <= args.repeats <= 10 or not 0 < args.budget <= 5:
         parser.error("Use 1–10 repeats and a per-run budget between 0 and 5 USD")
     with tempfile.TemporaryDirectory(prefix="cortex-tasks-") as directory:
-        result = evaluate(Path(directory), args.live, args.repeats, args.model, args.budget, args.output.with_suffix(""), args.case, args.client)
+        result = evaluate(Path(directory), args.live, args.repeats, args.model, args.budget, args.output.with_suffix(""), args.case, args.client, args.compare_context_budgets)
     args.output.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
     print(json.dumps({"artifact": str(args.output), "checks": result["checks"], "comparisons": result["comparisons"]}, ensure_ascii=False))
     if args.check_regression and result["regression"]["passed"] is not True:

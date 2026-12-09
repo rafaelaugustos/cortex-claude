@@ -168,6 +168,14 @@ interface TaskVariant {
   failures: number
 }
 
+interface ProviderUsage {
+  sessions: number
+  input_tokens: number
+  output_tokens: number
+  cache_read_tokens: number
+  cache_creation_tokens: number
+}
+
 export interface LearningData {
   lessons: Lesson[]
   stats: {
@@ -175,17 +183,19 @@ export interface LearningData {
     tasks_open: number
     selection: Record<string, number>
     feedback: Record<string, number>
+    read_coverage?: { native_read?: number; shell?: number }
     reads: { full: number; delta: number; unchanged: number; emitted_tokens: number; avoided_tokens: number }
     states: Record<string, number>
     confirmations_required: number
     injected_tokens: number
     repeat_tokens_avoided: number
+    complex_context_tokens?: number
     max_context_tokens: number
     max_session_tokens: number
     detail_tokens: number
     semantic_status: string
     semantic_indexed: number
-    usage: { sessions: number; messages: number; input_tokens: number; output_tokens: number; cache_read_tokens: number; cache_creation_tokens: number }
+    usage: ProviderUsage & { messages: number; by_client?: Record<string, ProviderUsage> }
     comparisons: { task: string; model: string; baseline: TaskVariant; memory: TaskVariant; token_change_percent: number | null; quality_preserved: boolean }[]
   }
 }

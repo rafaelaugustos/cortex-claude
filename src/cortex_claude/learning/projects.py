@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING
 
 from cortex_claude.core.privacy import strip_private
 from cortex_claude.embeddings.tokenizer import count_tokens
-from cortex_claude.learning.extraction import terms
+from cortex_claude.learning.extraction import search_spellings, terms
 from cortex_claude.learning.policy import changed, snapshot
 
 if TYPE_CHECKING:
@@ -195,16 +195,36 @@ def _fresh(origin: str, sources: dict) -> bool:
     return all((loaded := _read(root, path)) is not None and loaded[1] == digest for path, digest in sources.items())
 
 
-def project_detail(store: LearningStore, cwd: str) -> dict | None:
+def project_detail(store: LearningStore, cwd: str, *, cues: set[str] | None = None) -> dict | None:
     from cortex_claude.learning.store import context_origin
     row = store.conn.execute("SELECT * FROM project_profiles WHERE origin=?", (context_origin(cwd),)).fetchone()
     if not row:
         return None
     result = {**json.loads(row["data"]), "origin": row["origin"], "revision": row["revision"], "updated_at": row["updated_at"], "needs_review": not _fresh(row["origin"], json.loads(row["sources"]))}
-    result["notes"] = [{**dict(note), "sources": list(json.loads(note["sources"])), "needs_review": changed(row["origin"], json.loads(note["sources"]))} for note in store.conn.execute("SELECT * FROM project_notes WHERE origin=? ORDER BY updated_at DESC", (row["origin"],))]
+    rows = """SELECT n.*,u.dormant_at,u.last_used,u.uses,u.pinned FROM project_notes n
+        LEFT JOIN memory_use u ON u.kind='note' AND u.id=n.id WHERE n.origin=?"""
+    args = [row["origin"]]
+    if cues is None:
+        rows += ' ORDER BY n.updated_at DESC'
+    elif cues:
+        match = ' OR '.join('"' + word + '"' for word in sorted(search_spellings(set(sorted(cues)[:48]))))
+        # Verify files only for the best topical matches. Explicit project reads retain the full review queue.
+        rows += """ AND n.rowid IN (SELECT f.rowid FROM project_notes_fts f JOIN project_notes p ON p.rowid=f.rowid
+            LEFT JOIN memory_use m ON m.kind='note' AND m.id=p.id
+            WHERE project_notes_fts MATCH ? AND p.origin=? AND (?=0 OR m.dormant_at IS NULL)
+            ORDER BY rank,p.updated_at DESC LIMIT 16) ORDER BY n.updated_at DESC"""
+        args.extend([match, row["origin"], int(store.retention.enabled)])
+    else:
+        rows += ' AND 0'
+    result["notes"] = [{**dict(note), "sources": list(json.loads(note["sources"])),
+                        "needs_review": changed(row["origin"], json.loads(note["sources"]))}
+                       for note in store.conn.execute(rows, args)]
     from cortex_claude.learning.analysis import outdated
     result.pop('declaration_stamps', None)
-    result['changed_files'] = outdated(store, row['origin'])
+    if cues is not None:
+        # Automatic prompts use verified notes and declarations only.
+        result.pop('analysis', None)
+    result['changed_files'] = outdated(store, row['origin']) if cues is None else []
     result['review_queue'] = [{'id': note['id'], 'section': note['section'], 'sources': note['sources'],
         'reason': 'source-changed-or-missing'} for note in result['notes'] if note['needs_review']]
     if result['changed_files']:
@@ -241,10 +261,10 @@ def add_note(store: LearningStore, cwd: str, section: str, content: str, sources
     note_id = 'project-note:' + hashlib.sha256(f"{origin}:{section}:{content}".encode()).hexdigest()[:16]
     with store.conn:
         existing = store.conn.execute("SELECT sources FROM project_notes WHERE id=?", (note_id,)).fetchone()
-        count = store.conn.execute("SELECT COUNT(*) FROM project_notes WHERE origin=?", (origin,)).fetchone()[0]
-        if not existing and count >= 20:
-            raise ValueError("Keep at most 20 project conclusions; remove obsolete notes first")
         store.conn.execute("INSERT INTO project_notes VALUES (?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET sources=excluded.sources,updated_at=excluded.updated_at", (note_id, origin, section, content, json.dumps(fingerprints), time.time()))
+        from cortex_claude.learning.retention import touch
+        if existing:
+            touch(store.conn, 'note', note_id)
         if not existing or json.loads(existing[0]) != fingerprints:
             store.conn.execute("UPDATE project_profiles SET revision=revision+1 WHERE origin=?", (origin,))
     return {"id": note_id, "section": section, "source": "assistant-synthesis", "evidence_files": list(fingerprints)}
@@ -253,20 +273,30 @@ def add_note(store: LearningStore, cwd: str, section: str, content: str, sources
 def project_context(store: LearningStore, query: str, cwd: str, sid: str | None) -> dict | None:
     if not store.config.project_memory:
         return None
-    data = project_detail(store, cwd)
+    if sid:
+        from cortex_claude.learning.store import context_origin
+        if store.conn.execute("SELECT 1 FROM project_profiles p JOIN project_deliveries d ON d.origin=p.origin AND d.revision=p.revision WHERE p.origin=? AND d.session_id=?", (context_origin(cwd),sid)).fetchone():
+            return None
+    cues = terms(query)
+    data = project_detail(store, cwd, cues=cues)
     if not data or data["needs_review"]:
         return None
-    if sid and store.conn.execute("SELECT 1 FROM project_deliveries WHERE session_id=? AND origin=? AND revision=?", (sid, data["origin"], data["revision"])).fetchone():
-        return None
-    cues = terms(query)
     relevant = cues & (terms(data["name"] + ' ' + data["purpose"]) | {'code', 'project', 'projeto', 'repository', 'repositorio', 'test', 'build', 'architecture', 'api', 'frontend', 'backend', 'bug', 'stack', 'implement', 'deploy'})
-    if not relevant:
+    if not relevant and not data["notes"]:
         return None
     line = '- Project ' + data['name'] + ' (details and sources: cortex_project read).'
     if data.get('review_queue'):
         line += f" {len(data['review_queue'])} prior conclusions have changed sources; re-read before using them."
-    for note in sorted(data["notes"], key=lambda n: len(cues & terms(n["content"])), reverse=True):
-        if not note["needs_review"] and cues & terms(note["content"]):
+    selected_note = None
+    from cortex_claude.learning.retention import strength
+    def score(note):
+        overlap = len(cues & terms(note["content"]))
+        if not store.retention.enabled or note["pinned"]:
+            return overlap
+        return overlap * strength(max(note["updated_at"], note["last_used"] or 0),
+                                  note["uses"] or 0, time.time(), store.retention.half_life_days)
+    for note in sorted(data["notes"], key=score, reverse=True):
+        if not note["needs_review"] and not (store.retention.enabled and note.get("dormant_at")) and cues & terms(note["content"]):
             # Prefer an actual conclusion to a longer inventory. Use complete
             # sentences and keep the full source trail in the bounded read tool.
             sentences = re.split(r'(?<=[.!?])\s+', note['content'])
@@ -277,6 +307,7 @@ def project_context(store: LearningStore, query: str, cwd: str, sid: str | None)
                     break
                 line, added = proposal, True
             if added:
+                selected_note = note["id"]
                 break
     for module in data["modules"][:3]:
         proposal = line + f" Declared {module['path']}: {', '.join(module['stack'][:4])}."
@@ -288,7 +319,7 @@ def project_context(store: LearningStore, query: str, cwd: str, sid: str | None)
                 if count_tokens(proposal) <= 115:
                     line = proposal
                 break
-    return {"origin": data["origin"], "revision": data["revision"], "line": line}
+    return {"origin": data["origin"], "revision": data["revision"], "line": line, "note_id": selected_note}
 
 
 def read_project(store: LearningStore, cwd: str, max_tokens: int = 800) -> dict:

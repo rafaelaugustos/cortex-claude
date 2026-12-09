@@ -13,6 +13,7 @@ def main(args: list[str]) -> None:
     commands.add_parser('backup')
     commands.add_parser('list')
     commands.add_parser('retry')
+    commands.add_parser('migrate-queue')
     commands.add_parser('self-test')
     commands.add_parser('diagnose')
     commands.add_parser('install-services')
@@ -47,6 +48,9 @@ def main(args: list[str]) -> None:
             result = backups.test_restore(home, options.backup_id)
         elif options.action == 'restore':
             result = backups.restore(home, options.backup_id, options.destination.expanduser())
+        elif options.action == 'migrate-queue':
+            from cortex_claude.reliability.queue import migrate
+            result = migrate(home)
         elif options.action == 'retry':
             from cortex_claude.reliability.queue import retry
             result = retry(home)

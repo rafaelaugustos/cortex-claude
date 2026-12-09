@@ -176,6 +176,8 @@ def read_details(store: LearningStore, lesson_id: str, cwd: str, sid: str | None
         used = count_tokens(json.dumps(result, ensure_ascii=False))
         if used > limit:
             return {"status": "budget-exhausted", "required_tokens": used, "available_tokens": limit}
+        from cortex_claude.learning.retention import touch
+        touch(store.conn, "lesson", lesson_id)
         store.conn.execute("INSERT INTO detail_deliveries VALUES (?,?,?)", (sid, lesson_id, used))
         store.conn.execute("UPDATE sessions SET detail_tokens=detail_tokens+? WHERE id=?", (used, sid))
         return result

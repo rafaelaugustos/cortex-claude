@@ -85,15 +85,18 @@ def test_failed_jobs_retry_in_order_without_losing_other_sessions(environment):
 
 def test_malformed_pending_record_is_preserved_and_other_jobs_continue(environment):
     home, _ = environment
-    ident = enqueue(home, 'test', {'session_id': 'a'})
+    ident = 'f' * 64
     path = home / 'recovery' / 'pending' / f'{ident}.json'
+    path.parent.mkdir(parents=True)
     damaged = json.dumps({'id': ident, 'payload': {'data': []}, 'kind': 'hook'})
     path.write_text(damaged)
     other = enqueue(home, 'test', {'session_id': 'b'})
     seen = []
     result = drain(home, lambda job: seen.append(job['id']))
     assert seen == [other] and result['errors'] == 1
-    assert path.read_text() == damaged
+    from cortex_claude.reliability.queue_db import connect
+    with connect(home) as conn:
+        assert conn.execute('SELECT raw FROM invalid_files').fetchone()[0] == damaged.encode()
     assert pending(home)[0]['error'] == 'InvalidJob'
 
 

@@ -75,6 +75,10 @@ test('Mavis dashboard uses the real API for feedback, resolution, tasks and arch
   await expect(page.getByText('2 memórias removidas.', { exact: true })).toBeVisible()
   await page.getByRole('link', { name: 'Economia de tokens', exact: true }).click()
   await expect(page.getByRole('heading', { name: 'Comparações com tarefas reais' })).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'Claude Code', exact: true })).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'Codex', exact: true })).toBeVisible()
+  await expect(page.getByText('Leituras nativas observadas', { exact: true })).toBeVisible()
+  await expect(page.getByText('Já entregue nesta sessão', { exact: true })).toBeVisible()
   expect(errors).toEqual([])
 })
 
