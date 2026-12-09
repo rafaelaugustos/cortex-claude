@@ -4,6 +4,7 @@ from __future__ import annotations
 from typing import BinaryIO
 
 MAX_HOOK_INPUT_BYTES = 8 * 1024 * 1024
+HOOK_METADATA_FIELDS = ('source', 'turn_id', 'tool_use_id', 'transcript_path')
 
 
 class HookInputTooLarge(ValueError):

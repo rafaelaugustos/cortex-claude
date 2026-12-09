@@ -4,16 +4,10 @@ from __future__ import annotations
 import json
 import os
 import socket
-import subprocess
 import sys
 import time
 from pathlib import Path
 
-from cortex_claude.core.privacy import strip_private
-from cortex_claude.learning.config import LearningConfig
-from cortex_claude.learning.extraction import extract_observations
-from cortex_claude.learning.store import LearningStore
-from cortex_claude.learning.semantic import SemanticClient, SemanticService
 from cortex_claude.reliability.hook_input import MAX_HOOK_INPUT_BYTES, HookInputTooLarge, read_input
 
 
@@ -31,6 +25,7 @@ def _send(home: Path, payload: dict, timeout: float = .4) -> bool:
 
 
 def _start_daemon(home: Path, cwd: str) -> None:
+    import subprocess
     # The separate process owns startup and model loading. A session hook never
     # waits for it; learning/retrieval also work when it is unavailable.
     if _send(home, {"action": "ping"}, timeout=.1):
@@ -53,6 +48,12 @@ def _start_daemon(home: Path, cwd: str) -> None:
 
 
 def process_event(event: str, payload: dict, home: Path, *, retrieve: bool = True) -> dict:
+    from cortex_claude.core.privacy import strip_private
+    from cortex_claude.learning.config import LearningConfig
+    from cortex_claude.learning.extraction import extract_observations
+    from cortex_claude.learning.semantic import SemanticClient
+    from cortex_claude.learning.store import LearningStore
+
     config = LearningConfig.load(home)
     cwd = payload.get("cwd") or os.getcwd()
     sid = payload.get("session_id")
@@ -132,16 +133,38 @@ def run_hook(event: str, client: str = 'claude') -> None:
         stage = 'parse_input'
         payload = json.loads(raw.decode('utf-8'))
         del raw
-        if not isinstance(payload, dict):
+    except Exception as error:
+        result, diagnostic = _hook_error(home, event, client, stage, input_bytes, error)
+    else:
+        if not isinstance(payload, dict) or 'cortex' in str(payload.get('tool_name', '')).lower():
             return
-        if 'cortex' in str(payload.get('tool_name', '')).lower():
-            return
+        reply = request_id = None
+        if event == 'UserPromptSubmit':
+            from cortex_claude.reliability.prompt_transport import forward_prompt
+            reply, request_id = forward_prompt(home, payload, client, input_bytes)
+        if reply is None:
+            reply = handle_hook(home, event, payload, client, input_bytes, request_id)
+        result, diagnostic = reply
+    if diagnostic:
+        print(diagnostic, file=sys.stderr)
+    if result or (client == 'codex' and event == 'Stop' and not diagnostic):
+        print(json.dumps(result, ensure_ascii=False))
+
+
+def handle_hook(home: Path, event: str, payload: dict, client: str, input_bytes: int,
+                request_id: str | None = None) -> tuple[dict, str | None]:
+    stage = 'normalize'
+    try:
+        from cortex_claude.learning.config import LearningConfig
+        from cortex_claude.learning.store import LearningStore
+        from cortex_claude.learning.semantic import SemanticClient
         from cortex_claude.reliability.events import normalize, apply
         from cortex_claude.reliability.queue import enqueue, drain
         from cortex_claude.reliability.checkpoints import startup_context
-        stage = 'normalize'
         data = normalize(event, payload, client)
-        ident = f"{client}:{data.get('session_id')}:{event}:{data.get('turn_id')}:{data.get('tool_use_id')}" if data.get('turn_id') or data.get('tool_use_id') else None
+        ident = request_id
+        if data.get('turn_id') or data.get('tool_use_id'):
+            ident = f"{client}:{data.get('session_id')}:{event}:{data.get('turn_id')}:{data.get('tool_use_id')}"
         stage = 'enqueue'
         job_id = enqueue(home, 'hook', {'event': event, 'data': data}, ident)
         from cortex_claude.reliability.files import state
@@ -158,46 +181,51 @@ def run_hook(event: str, client: str = 'claude') -> None:
                     result = startup_context(store, data['cwd'], sid)
                 else:
                     observed = [row[0] for row in store.conn.execute("SELECT e.lesson_id FROM evidence e JOIN lessons l ON l.id=e.lesson_id WHERE e.session_id=? AND e.source='user-prompt' AND l.content=?", (sid, data.get('prompt', '')))]
-                    context = store.context(data.get('prompt', ''), data['cwd'], sid, already_known=observed)
+                    context = store.context(data.get('prompt', ''), data['cwd'], sid, already_known=observed,
+                                            request_id=request_id)
                     if context['context']:
                         result = {'hookSpecificOutput': {'hookEventName': event, 'additionalContext': context['context']}}
             if result.get('hookSpecificOutput', {}).get('additionalContext'):
                 state(home, **{f'client_{client}_context_at': time.time()})
             if not (home / 'recovery' / 'receipts' / f'{job_id}.json').exists():
                 result['systemMessage'] = 'Cortex: este evento está salvo em disco, mas o processamento da memória está pendente.'
-        if result or (client == 'codex' and event == 'Stop'):
-            print(json.dumps(result, ensure_ascii=False))
         if event == 'SessionStart':
             stage = 'start_daemon'
             _start_daemon(home, data['cwd'])
+        return result, None
     except Exception as error:
-        # Preserve the legacy marker, plus safe metadata identifying the stage.
-        # Never log exception messages, input fragments, or JSONDecodeError.doc.
-        try:
-            home.mkdir(parents=True, exist_ok=True)
-            (home / "hook-error.log").write_text(f"{event}: {type(error).__name__}\n")
-            from cortex_claude.reliability.files import write_json
-            write_json(home / 'recovery/hook-error.json', {
-                'event': event, 'client': client, 'type': type(error).__name__,
-                'stage': stage, 'at': time.time(),
-                'input_bytes_read': MAX_HOOK_INPUT_BYTES + 1 if isinstance(error, HookInputTooLarge) else input_bytes,
-                'input_limit_bytes': MAX_HOOK_INPUT_BYTES,
-            })
-        except OSError:
-            pass
-        if isinstance(error, HookInputTooLarge):
-            message = 'Cortex: evento excedeu o limite de entrada de 8 MiB e não foi salvo. Confira Saúde no dashboard.'
-        elif stage == 'parse_input' and isinstance(error, (json.JSONDecodeError, UnicodeDecodeError)):
-            message = f'Cortex: entrada do hook não é JSON UTF-8 válido ({type(error).__name__}); este evento não foi salvo. Confira Saúde no dashboard.'
-        else:
-            message = f'Cortex: falha ao salvar/processar memória ({type(error).__name__}, etapa: {stage}). Confira Saúde no dashboard; este evento pode não ter sido salvo.'
-        print(message, file=sys.stderr)
-        if event not in {'PreCompact', 'PostCompact', 'SessionEnd'}:
-            print(json.dumps({'systemMessage': message}))
+        return _hook_error(home, event, client, stage, input_bytes, error)
+
+
+def _hook_error(home: Path, event: str, client: str, stage: str, input_bytes: int | None,
+                error: Exception) -> tuple[dict, str]:
+    # A JSONDecodeError can contain the entire prompt. Store only safe metadata.
+    try:
+        home.mkdir(parents=True, exist_ok=True)
+        (home / "hook-error.log").write_text(f"{event}: {type(error).__name__}\n")
+        from cortex_claude.reliability.files import write_json
+        write_json(home / 'recovery/hook-error.json', {
+            'event': event, 'client': client, 'type': type(error).__name__,
+            'stage': stage, 'at': time.time(),
+            'input_bytes_read': MAX_HOOK_INPUT_BYTES + 1 if isinstance(error, HookInputTooLarge) else input_bytes,
+            'input_limit_bytes': MAX_HOOK_INPUT_BYTES,
+        })
+    except OSError:
+        pass
+    if isinstance(error, HookInputTooLarge):
+        message = 'Cortex: evento excedeu o limite de entrada de 8 MiB e não foi salvo. Confira Saúde no dashboard.'
+    elif stage == 'parse_input' and isinstance(error, (json.JSONDecodeError, UnicodeDecodeError)):
+        message = f'Cortex: entrada do hook não é JSON UTF-8 válido ({type(error).__name__}); este evento não foi salvo. Confira Saúde no dashboard.'
+    else:
+        message = f'Cortex: falha ao salvar/processar memória ({type(error).__name__}, etapa: {stage}). Confira Saúde no dashboard; este evento pode não ter sido salvo.'
+    return ({} if event in {'PreCompact', 'PostCompact', 'SessionEnd'} else {'systemMessage': message}), message
 
 
 def learning_cli(args: list[str]) -> None:
     import argparse
+    from cortex_claude.learning.config import LearningConfig
+    from cortex_claude.learning.semantic import SemanticClient, SemanticService
+    from cortex_claude.learning.store import LearningStore
     parser = argparse.ArgumentParser(description="Inspect and test Cortex's shared learning memory")
     parser.add_argument("action", choices=["status", "list", "context", "forget", "read", "prepare", "record-run"])
     parser.add_argument("value", nargs="?", default="")
