@@ -49,8 +49,11 @@ def upgrade(conn: sqlite3.Connection) -> None:
             "CREATE TABLE IF NOT EXISTS project_deliveries (session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, origin TEXT NOT NULL REFERENCES project_profiles(origin) ON DELETE CASCADE, revision INTEGER NOT NULL, PRIMARY KEY(session_id,origin))",
             "CREATE TABLE IF NOT EXISTS automatic_checkpoints (session_id TEXT NOT NULL, origin TEXT NOT NULL, client TEXT NOT NULL, task_id TEXT NOT NULL, goal TEXT NOT NULL, last_message TEXT NOT NULL, files TEXT NOT NULL, event_at REAL NOT NULL, event_id TEXT NOT NULL, PRIMARY KEY(session_id,origin))",
             "CREATE TABLE IF NOT EXISTS durable_writes (id INTEGER PRIMARY KEY CHECK(id=1), saved_at REAL NOT NULL, kind TEXT NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS prompt_replies (session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, request_id TEXT NOT NULL, result TEXT NOT NULL, expires_at INTEGER NOT NULL, PRIMARY KEY(session_id,request_id))",
+            "CREATE INDEX IF NOT EXISTS prompt_replies_expiry ON prompt_replies(expires_at)",
         ):
             conn.execute(sql)
+        conn.execute("DELETE FROM prompt_replies WHERE expires_at <= CAST(strftime('%s','now') AS INTEGER)")
         conn.execute("INSERT OR IGNORE INTO durable_writes VALUES (1,0,'none')")
         for table in ('lessons', 'project_profiles', 'project_notes', 'work_items'):
             for event in ('INSERT', 'UPDATE', 'DELETE'):

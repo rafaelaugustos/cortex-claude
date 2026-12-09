@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -22,6 +23,8 @@ from cortex_claude.code.facts import (
     mention_facts,
     symbols_to_facts,
 )
+from cortex_claude.reliability.hook_input import MAX_HOOK_INPUT_BYTES
+from cortex_claude.reliability.prompt_transport import MAX_DAEMON_REQUEST
 from cortex_claude.server.config import CortexConfig
 
 CORTEX_HOME = Path(os.environ.get("CORTEX_HOME", str(Path.home() / ".cortex-claude"))).expanduser()
@@ -49,6 +52,9 @@ class CortexDaemon:
         self._project_scan_tasks: dict[str, asyncio.Task] = {}
         self._background: set[asyncio.Task] = set()
         self._clients: set[asyncio.Task] = set()
+        # Leave executor capacity for semantic requests that a running hook
+        # makes back into this daemon.
+        self._prompt_slots = asyncio.Semaphore(2)
         self._stopping = asyncio.Event()
         from cortex_claude.learning.config import LearningConfig
         from cortex_claude.learning.semantic import SemanticService
@@ -64,7 +70,7 @@ class CortexDaemon:
                 chunks, size = [], 0
                 while chunk := await reader.read(65536):
                     size += len(chunk)
-                    if size > 1_000_000:
+                    if size > MAX_DAEMON_REQUEST:
                         raise ValueError("Request too large")
                     chunks.append(chunk)
                 return b"".join(chunks)
@@ -92,10 +98,31 @@ class CortexDaemon:
             await asyncio.sleep(0)
 
     async def _dispatch(self, action: str, request: dict) -> dict:
+        if action == 'prompt_hook':
+            return await self._prompt_hook(request)
         if action in {'ping', 'learning_vectors', 'index_project', 'refresh_project', 'cluster', 'cluster_backfill'}:
             return await self._dispatch_unlocked(action, request)
         async with self._database_lock():
             return await self._dispatch_unlocked(action, request)
+
+    async def _prompt_hook(self, request: dict) -> dict:
+        from cortex_claude.hooks import handle_hook
+        client = request.get('client')
+        payload = request.get('payload')
+        request_id = request.get('request_id')
+        input_bytes = request.get('input_bytes')
+        if (client not in ('claude', 'codex') or not isinstance(payload, dict)
+                or not isinstance(payload.get('cwd'), str) or not os.path.isabs(payload['cwd'])
+                or not isinstance(request_id, str) or not re.fullmatch(r'[0-9a-f]{32}', request_id)
+                or type(input_bytes) is not int or not 0 <= input_bytes <= MAX_HOOK_INPUT_BYTES):
+            return {'error': 'Invalid prompt hook request'}
+        if self._prompt_slots.locked():
+            return {'busy': True}
+        async with self._prompt_slots:
+            result, diagnostic = await asyncio.to_thread(
+                handle_hook, CORTEX_HOME, 'UserPromptSubmit', payload, client, input_bytes, request_id
+            )
+            return {'hook': result, 'diagnostic': diagnostic}
 
     def _database_lock(self) -> asyncio.Lock:
         if not hasattr(self, '_engine_lock'):

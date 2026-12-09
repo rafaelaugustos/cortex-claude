@@ -367,7 +367,7 @@ class LearningStore:
 
     def context(self, query: str, cwd: str, session_id: str | None = None,
                 max_tokens: int | None = None, delivered: bool = True,
-                already_known: list[str] | None = None) -> dict:
+                already_known: list[str] | None = None, request_id: str | None = None) -> dict:
         if not self.config.enabled or not strip_private(query).strip() or acknowledgement(query):
             return {"context": "", "tokens": 0, "ids": []}
         sid = self.session(session_id, cwd) if delivered else None
@@ -380,6 +380,11 @@ class LearningStore:
         project = None
         self.conn.execute("BEGIN IMMEDIATE")
         with self.conn:
+            if request_id and sid:
+                cached = self.conn.execute("SELECT result FROM prompt_replies WHERE session_id=? AND request_id=?",
+                                           (sid, request_id)).fetchone()
+                if cached:
+                    return json.loads(cached[0])
             if sid:
                 spent = self.conn.execute("SELECT injected_tokens+detail_tokens FROM sessions WHERE id=?", (sid,)).fetchone()[0]
                 limit = min(limit, max(0, self.config.max_session_tokens - spent))
@@ -438,8 +443,14 @@ class LearningStore:
                     "UPDATE sessions SET injected_tokens=injected_tokens+?, avoided_tokens=avoided_tokens+? WHERE id=?",
                     (used, skipped, sid),
                 )
-        return {"context": context, "tokens": used, "ids": selected, "repeat_tokens_avoided": skipped,
-                "task_id": checkpoint["id"] if checkpoint else None}
+            result = {"context": context, "tokens": used, "ids": selected, "repeat_tokens_avoided": skipped,
+                      "task_id": checkpoint["id"] if checkpoint else None}
+            if request_id and sid:
+                # Commit the reply with delivery receipts. A disconnected client can
+                # finish this invocation locally without charging the budget twice.
+                self.conn.execute("INSERT INTO prompt_replies VALUES (?,?,?,?)",
+                                  (sid, request_id, json.dumps(result, ensure_ascii=False), int(time.time()) + 60))
+        return result
 
     def list(self, limit: int = 30) -> list[dict]:
         with self.conn:

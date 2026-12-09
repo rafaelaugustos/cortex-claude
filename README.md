@@ -105,6 +105,8 @@ The [0.11.0 evaluation](docs/evaluations/0.11.0.json) expands this to five tasks
 
 ## Recovery and Codex
 
+Claude and Codex forward each prompt to the running Cortex daemon over its local Unix socket. The daemon reuses the loaded tokenizer and returns the usual hook output. The same Python handler runs in the hook process when the daemon is offline, busy or from an older installation. If the connection drops after delivery, the hook can recover that invocation's reply without spending the session's token budget twice.
+
 Both clients use the same local `learning.db`. Project knowledge keeps its repository origin and source fingerprints. Hooks first persist minimized events to an atomic disk queue; retries preserve session ordering and acknowledge only after durable effects. SQLite writes use WAL and `synchronous=FULL`. No extra model call is needed for recovery.
 
 ```bash

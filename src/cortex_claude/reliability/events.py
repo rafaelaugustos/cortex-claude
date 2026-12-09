@@ -6,6 +6,7 @@ from pathlib import Path
 
 from cortex_claude.core.privacy import strip_private
 from cortex_claude.reliability.checkpoints import compact
+from cortex_claude.reliability.hook_input import HOOK_METADATA_FIELDS
 from cortex_claude.reliability.queue import enqueue
 
 
@@ -16,7 +17,7 @@ def normalize(event: str, payload: dict, client: str) -> dict:
     result: dict = {'client': client, 'cwd': str(Path(payload.get('cwd') or '.').resolve())}
     if isinstance(sid, str):
         result['session_id'] = sid if sid.startswith(client + ':') else client + ':' + sid
-    for key in ('source', 'turn_id', 'tool_use_id', 'transcript_path'):
+    for key in HOOK_METADATA_FIELDS:
         if isinstance(payload.get(key), str):
             result[key] = strip_private(payload[key])[:4096]
     if event == 'UserPromptSubmit':
