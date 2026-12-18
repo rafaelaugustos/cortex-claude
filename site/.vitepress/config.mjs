@@ -152,6 +152,29 @@ function pageUrl(dir, sourcePath) {
   return dir ? `${site}/${dir}/${path}` : `${site}/${path}`
 }
 
+const analytics = 'G-F51F0TLE62'
+
+const googleTag = `window.dataLayer = window.dataLayer || [];
+function gtag() { dataLayer.push(arguments); }
+gtag("js", new Date());
+gtag("set", "allow_ad_personalization_signals", false);
+gtag("config", "${analytics}");
+(() => {
+  const fromAd = /[?&](gclid|gbraid|wbraid|utm_[a-z]+)=/.test(location.search) || /(?:^|;\\s*)_gcl_(aw|gb|gs)=/.test(document.cookie);
+  const triggers = ["pointerdown", "pointermove", "keydown", "touchstart", "scroll", "wheel"];
+  const load = () => {
+    triggers.forEach((type) => removeEventListener(type, load, true));
+    if (document.querySelector("script[data-gtag]")) return;
+    const tag = document.createElement("script");
+    tag.async = true;
+    tag.dataset.gtag = "";
+    tag.src = "https://www.googletagmanager.com/gtag/js?id=${analytics}";
+    document.head.append(tag);
+  };
+  if (fromAd) load();
+  else triggers.forEach((type) => addEventListener(type, load, { capture: true, passive: true }));
+})();`
+
 export default defineConfig({
   title: 'Cortex',
   description: locales.root.description,
@@ -173,7 +196,8 @@ export default defineConfig({
     ['meta', { property: 'og:image:alt', content: socialImageAlt }],
     ['meta', { name: 'twitter:card', content: 'summary_large_image' }],
     ['meta', { name: 'twitter:image', content: socialImage }],
-    ['meta', { name: 'twitter:image:alt', content: socialImageAlt }]
+    ['meta', { name: 'twitter:image:alt', content: socialImageAlt }],
+    ['script', {}, googleTag]
   ],
   transformHead({ pageData }) {
     if (pageData.isNotFound || pageData.relativePath === '404.md') {
